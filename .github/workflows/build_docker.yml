@@ -1,9 +1,14 @@
 name: Build Docker Image
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      use_artifacts:
+        type: boolean
+        default: false
+    secrets:
+      GHCR_PAT:
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -16,9 +21,30 @@ env:
 jobs:
   docker:
     runs-on: ubuntu-latest
+    env:
+      CACHE_TAG: ${{ inputs.use_artifacts && 'buildcache-release' || 'buildcache' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Download Linux release archives
+        if: inputs.use_artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: duck2api-*-linux-*
+          path: archives
+          merge-multiple: true
+
+      - name: Prepare Linux binaries
+        if: inputs.use_artifacts
+        shell: bash
+        run: |
+          for arch in amd64 arm64; do
+            archive="duck2api-${GITHUB_REF_NAME#v}-linux-${arch}"
+            mkdir -p "dist/${arch}"
+            tar -xzf "archives/${archive}.tar.gz" -C "dist/${arch}" --strip-components=1 "${archive}/duck2api"
+            test -x "dist/${arch}/duck2api"
+          done
 
       - name: Set release metadata
         id: release
@@ -29,9 +55,6 @@ jobs:
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "sha_short=${GITHUB_SHA::12}" >> "${GITHUB_OUTPUT}"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -46,8 +69,9 @@ jobs:
       - name: Build and push to GHCR
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ inputs.use_artifacts && './dist' || '.' }}
           file: Dockerfile
+          target: ${{ inputs.use_artifacts && 'prebuilt' || 'source' }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -55,5 +79,5 @@ jobs:
             ${{ env.GHCR_REPO }}:${{ steps.release.outputs.version }}
             ${{ env.GHCR_REPO }}:${{ steps.release.outputs.tag }}
             ${{ env.GHCR_REPO }}:${{ steps.release.outputs.sha_short }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ env.GHCR_REPO }}:${{ env.CACHE_TAG }}
+          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:${{ env.CACHE_TAG }},mode=max

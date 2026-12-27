@@ -125,8 +125,6 @@ func toImagePart(src *ImageSource) map[string]interface{} {
 }
 
 // convertBlocks turns Anthropic content blocks into one or more OpenAI messages.
-// Because DuckDuckGo only carries text/images, tool_use/tool_result/thinking
-// blocks are folded into text so conversation context is preserved.
 func convertBlocks(role string, blocks []ContentBlock) []officialtypes.ApiMessage {
 	var textParts []string
 	var imageParts []map[string]interface{}
@@ -141,9 +139,6 @@ func convertBlocks(role string, blocks []ContentBlock) []officialtypes.ApiMessag
 			if b.Source != nil && b.Source.Data != "" {
 				imageParts = append(imageParts, toImagePart(b.Source))
 			}
-		case "thinking":
-			// No CoT upstream; drop the thinking block (effort is mapped at the
-			// request level). We do not surface thinking text.
 		case "tool_use":
 			// Fold assistant tool calls into text so history stays coherent.
 			inputStr := ""

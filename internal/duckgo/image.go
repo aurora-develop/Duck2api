@@ -2,9 +2,7 @@ package duckgo
 
 import (
 	duckgotypes "aurora/typings/duckgo"
-	"bufio"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -17,60 +15,46 @@ type ImageResult struct {
 
 // ReadImageResponse reads the SSE response and extracts both text and image parts
 func ReadImageResponse(response *http.Response) ImageResult {
-	reader := bufio.NewReader(response.Body)
-	var textBuilder strings.Builder
+	var text strings.Builder
 	var images []duckgotypes.ImagePart
-
-	for {
-		line, err := reader.ReadString('\n')
+	titles := make(map[string]string)
+	for event, err := range events(response.Body) {
 		if err != nil {
-			if err == io.EOF {
-				break
-			}
 			return ImageResult{}
 		}
-		if len(line) < 6 {
-			continue
+		if event.Role == "assistant" || event.Role == "" {
+			text.WriteString(event.Message)
 		}
-		line = line[6:]
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "[DONE]") || strings.HasPrefix(line, "[PING]") || strings.HasPrefix(line, "[CHAT_TITLE") {
-			continue
-		}
-
-		var apiResp duckgotypes.ApiResponse
-		err = json.Unmarshal([]byte(line), &apiResp)
-		if err != nil || apiResp.Action != "success" {
-			continue
-		}
-
-		if apiResp.Message != "" {
-			textBuilder.WriteString(apiResp.Message)
-		}
-
-		// Extract image from parts (legacy format)
-		for _, part := range apiResp.Parts {
-			if part.Type == "generated-image" || part.Type == "image" {
-				images = append(images, part)
+		for _, part := range event.Parts {
+			if part.Type != "generated-image" && part.Type != "image" {
+				continue
 			}
-		}
-
-		// Extract image from data field (new format: ui-component with GenerateImage)
-		if apiResp.ToolName == "GenerateImage" && apiResp.Data != nil {
-			if imgData := apiResp.GetImageData(); imgData != nil && imgData.B64Image != "" {
-				images = append(images, duckgotypes.ImagePart{
-					Type:   "generated-image",
-					Result: imgData.B64Image,
-					Format: imgData.Format,
-					Width:  imgData.Width,
-					Height: imgData.Height,
-				})
+			if part.Data != nil && !part.Data.Final() {
+				continue
 			}
+			images = append(images, part)
 		}
+		if event.ToolName != "GenerateImage" && event.Name != "generate-image" {
+			continue
+		}
+		var data duckgotypes.ImagePartData
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		if data.Type == "image-title" {
+			titles[event.ToolCallId] = data.Title
+			continue
+		}
+		if !data.Final() || data.B64Image == "" {
+			continue
+		}
+		if data.Title == "" {
+			data.Title = titles[event.ToolCallId]
+		}
+		images = append(images, duckgotypes.ImagePart{
+			Type: "generated-image", Data: &data, Result: data.B64Image,
+			Format: data.Format, Width: data.Width, Height: data.Height,
+		})
 	}
-
-	return ImageResult{
-		Text:   textBuilder.String(),
-		Images: images,
-	}
+	return ImageResult{Text: text.String(), Images: images}
 }

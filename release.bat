@@ -1,5 +1,7 @@
 @echo off
 SETLOCAL
+SET CGO_ENABLED=0
+SET GOFLAGS=-mod=readonly -tags=nomsgpack -trimpath
 
 REM 指定编码为 UTF-8
 chcp 65001
@@ -20,35 +22,41 @@ REM 编译为 Windows/amd64
 echo 开始编译 Windows/amd64
 SET GOOS=windows
 SET GOARCH=amd64
-go build -o %OUTPUTDIR%/%OUTPUT_NAME%_windows_amd64.exe %GOFILE%
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_windows_amd64.exe %GOFILE% || exit /b 1
 echo 编译完成 Windows/amd64
 
 REM 编译为 Windows/386
 echo 开始编译 Windows/386
 SET GOOS=windows
 SET GOARCH=386
-go build -o %OUTPUTDIR%/%OUTPUT_NAME%_windows_386.exe %GOFILE%
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_windows_386.exe %GOFILE% || exit /b 1
 echo 编译完成 Windows/386
 
 REM 编译为 Linux/amd64
 echo 开始编译 Linux/amd64
 SET GOOS=linux
 SET GOARCH=amd64
-go build -o %OUTPUTDIR%/%OUTPUT_NAME%_linux_amd64 %GOFILE%
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_linux_amd64 %GOFILE% || exit /b 1
 echo 编译完成 Linux/amd64
 
 REM 编译为 macOS/amd64
 echo 开始编译 macOS/amd64
 SET GOOS=darwin
 SET GOARCH=amd64
-go build -o %OUTPUTDIR%/%OUTPUT_NAME%_macos_amd64 %GOFILE%
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_macos_amd64 %GOFILE% || exit /b 1
 echo 编译完成 macOS/amd64
+
+echo 开始编译 macOS/arm64
+SET GOOS=darwin
+SET GOARCH=arm64
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_macos_arm64 %GOFILE% || exit /b 1
+echo 编译完成 macOS/arm64
 
 REM 编译为 freebsd/amd64
 echo 开始编译 freebsd/amd64
 SET GOOS=freebsd
 SET GOARCH=amd64
-go build -o %OUTPUTDIR%/%OUTPUT_NAME%_freebsd_amd64 %GOFILE%
+go build -o %OUTPUTDIR%/%OUTPUT_NAME%_freebsd_amd64 %GOFILE% || exit /b 1
 echo 编译完成 freebsd/amd64
 
 REM 结束批处理脚本

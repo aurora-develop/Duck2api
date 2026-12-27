@@ -9,13 +9,17 @@ curl 示例请查看：[API.md](API.md)
 
 ### 编译部署
 
+源码构建需要 Go 1.27 或更高版本。Apple 芯片的 Mac 可在 Release 中下载以 `darwin-arm64.tar.gz` 结尾的压缩包。
+
 ```bash
 git clone https://github.com/aurora-develop/duck2api
 cd duck2api
-go build -o duck2api
+go build -tags=nomsgpack -o duck2api
 chmod +x ./duck2api
 ./duck2api
 ```
+
+Linux 和 macOS 上，替换可执行文件后向旧进程发送 `SIGHUP` 即可热重启。新进程就绪后，旧进程最多等待 30 秒让现有请求完成。Windows 支持按 Ctrl+C 优雅退出。
 
 ### Docker 部署
 
@@ -64,29 +68,29 @@ curl http://localhost:8080/v1/chat/completions \
 
 ### 推理模式 (Reasoning)
 
-使用 `reasoning_effort` 参数控制推理深度：
+Chat Completions、Responses 和图像接口默认使用 `gpt-6-luna`。设置 `reasoning_effort` 可启用推理摘要。
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.4-mini",
+    "model": "gpt-6-luna",
     "messages": [{"role": "user", "content": "证明勾股定理"}],
     "reasoning_effort": "high"
   }'
 ```
 
-支持的值：`none`（快速）、`low`、`medium`、`high`
+`none` 为快速模式，`low`、`medium`、`high` 映射为上游的 `low`。Chat Completions 将摘要写入 `reasoning_content`，正文写入 `content`。
 
 ### 网络搜索
 
-设置 `web_search: true` 启用联网搜索：
+设置 `web_search: true` 启用联网搜索。正文中的引用编号对应 `annotations`，`sources` 保存额外来源。多轮对话可将包含 `parts` 的助手消息原样传回。
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.4-nano",
+    "model": "gpt-6-luna",
     "messages": [{"role": "user", "content": "今天的科技新闻"}],
     "web_search": true
   }'
@@ -99,7 +103,7 @@ curl http://localhost:8080/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "一只可爱的猫咪坐在窗台上",
-    "model": "gpt-5.4-nano"
+    "model": "gpt-6-luna"
   }'
 ```
 
@@ -155,17 +159,18 @@ curl http://localhost:8080/v1/audio/transcriptions \
 ```bash
 curl http://localhost:8080/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"你好世界","voice":"alloy","response_format":"mp3"}' \
+  -d '{"model":"tts-1","input":"你好世界","voice":"voice-1","response_format":"mp3"}' \
   --output speech.mp3
 ```
 
-支持格式：mp3、wav、ogg、flac、aac（底层使用 Duck.ai 的 WebRTC + OpenAI Realtime API）
+语音通过 Duck.ai Live 的 WebRTC 会话生成。默认音色为 `voice-1`，兼容旧参数 `alloy`。直接输出 Ogg/Opus，MP3、WAV、FLAC、AAC 和 PCM 转码需要 FFmpeg。
 
 ## 支持的模型
 
 | 模型 | 类型 | 说明 |
 |------|------|------|
-| `gpt-5.4-nano` | 推理 | OpenAI 最新轻量推理模型 |
+| `gpt-6-luna` | 推理 | 默认模型，支持联网搜索和图像生成 |
+| `gpt-5.4-nano` | 推理 | OpenAI 轻量推理模型 |
 | `gpt-5.4-mini` | 推理 | OpenAI 推理模型 |
 | `claude-haiku-4-5` | 通用 | Anthropic Claude |
 | `tinfoil/gpt-oss-120b` | 通用 | OpenAI GPT-1.5 120B |

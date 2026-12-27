@@ -1,6 +1,9 @@
 package official
 
-import "encoding/json"
+import (
+	duckgotypes "aurora/typings/duckgo"
+	"encoding/json"
+)
 
 type ChatCompletionChunk struct {
 	ID      string    `json:"id"`
@@ -28,8 +31,12 @@ type Choices struct {
 }
 
 type Delta struct {
-	Content string `json:"content,omitempty"`
-	Role    string `json:"role,omitempty"`
+	ReasoningContent string                    `json:"reasoning_content,omitempty"`
+	Annotations      []ChatAnnotation          `json:"annotations,omitempty"`
+	Sources          []duckgotypes.Source      `json:"sources,omitempty"`
+	Parts            []duckgotypes.HistoryPart `json:"parts,omitempty"`
+	Content          string                    `json:"content,omitempty"`
+	Role             string                    `json:"role,omitempty"`
 }
 
 func NewChatCompletionChunk(text string) ChatCompletionChunk {
@@ -137,9 +144,30 @@ type ChatCompletion struct {
 	// ReasoningEffort echoes the resolved thinking-effort level (non-standard extra field).
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
+type URLCitation struct {
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	StartIndex int    `json:"start_index"`
+	EndIndex   int    `json:"end_index"`
+}
+
+type ChatAnnotation struct {
+	Type        string      `json:"type"`
+	URLCitation URLCitation `json:"url_citation"`
+}
+
+type ResponseAnnotation struct {
+	Type string `json:"type"`
+	URLCitation
+}
+
 type Msg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	ReasoningContent string                    `json:"reasoning_content,omitempty"`
+	Annotations      []ChatAnnotation          `json:"annotations,omitempty"`
+	Sources          []duckgotypes.Source      `json:"sources,omitempty"`
+	Parts            []duckgotypes.HistoryPart `json:"parts,omitempty"`
+	Role             string                    `json:"role"`
+	Content          string                    `json:"content"`
 }
 type Choice struct {
 	Index        int         `json:"index"`
@@ -165,6 +193,7 @@ type Timing struct {
 }
 
 type ResponseAPI struct {
+	Sources            []duckgotypes.Source   `json:"sources,omitempty"`
 	ID                 string                 `json:"id"`
 	Object             string                 `json:"object"`
 	CreatedAt          int64                  `json:"created_at"`
@@ -185,17 +214,24 @@ type ResponseAPI struct {
 }
 
 type ResponseOutput struct {
-	ID      string                  `json:"id"`
-	Type    string                  `json:"type"`
-	Status  string                  `json:"status"`
-	Role    string                  `json:"role"`
-	Content []ResponseOutputContent `json:"content"`
+	Parts   []duckgotypes.HistoryPart `json:"parts,omitempty"`
+	ID      string                    `json:"id"`
+	Type    string                    `json:"type"`
+	Status  string                    `json:"status"`
+	Role    string                    `json:"role,omitempty"`
+	Content []ResponseOutputContent   `json:"content,omitempty"`
+	Summary []SummaryPart             `json:"summary,omitempty"`
+}
+
+type SummaryPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
 type ResponseOutputContent struct {
-	Type        string        `json:"type"`
-	Text        string        `json:"text"`
-	Annotations []interface{} `json:"annotations"`
+	Type        string               `json:"type"`
+	Text        string               `json:"text"`
+	Annotations []ResponseAnnotation `json:"annotations"`
 }
 
 type ResponseUsage struct {
@@ -207,16 +243,19 @@ type ResponseUsage struct {
 }
 
 type ResponseStreamEvent struct {
-	Type         string          `json:"type"`
-	Sequence     int             `json:"sequence_number,omitempty"`
-	Response     *ResponseAPI    `json:"response,omitempty"`
-	Item         *ResponseOutput `json:"item,omitempty"`
-	ItemID       string          `json:"item_id,omitempty"`
-	Part         any             `json:"part,omitempty"`
-	OutputIndex  int             `json:"output_index,omitempty"`
-	ContentIndex int             `json:"content_index,omitempty"`
-	Delta        string          `json:"delta,omitempty"`
-	Text         string          `json:"text,omitempty"`
+	SummaryIndex    *int                `json:"summary_index,omitempty"`
+	Annotation      *ResponseAnnotation `json:"annotation,omitempty"`
+	AnnotationIndex *int                `json:"annotation_index,omitempty"`
+	Type            string              `json:"type"`
+	Sequence        int                 `json:"sequence_number,omitempty"`
+	Response        *ResponseAPI        `json:"response,omitempty"`
+	Item            *ResponseOutput     `json:"item,omitempty"`
+	ItemID          string              `json:"item_id,omitempty"`
+	Part            any                 `json:"part,omitempty"`
+	OutputIndex     *int                `json:"output_index,omitempty"`
+	ContentIndex    *int                `json:"content_index,omitempty"`
+	Delta           string              `json:"delta,omitempty"`
+	Text            string              `json:"text,omitempty"`
 }
 
 func (event ResponseStreamEvent) String() string {
@@ -270,7 +309,7 @@ func NewResponseOutput(text string) ResponseOutput {
 			{
 				Type:        "output_text",
 				Text:        text,
-				Annotations: []interface{}{},
+				Annotations: []ResponseAnnotation{},
 			},
 		},
 	}

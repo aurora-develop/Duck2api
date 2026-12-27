@@ -32,14 +32,30 @@ func capReasoningEffort(model string, effort string) string {
 	}
 }
 
+func ImageEditContent(prompt, mimeType string, image []byte) []any {
+	return []any{
+		map[string]any{"type": "text", "text": prompt},
+		map[string]any{"type": "image", "mimeType": mimeType, "image": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(image)},
+	}
+}
+
+func ImageRequest(model string, content any, effort string) duckgotypes.ApiRequest {
+	request := ConvertAPIRequestWithOptions(officialtypes.APIRequest{
+		Model:    model,
+		Messages: []officialtypes.ApiMessage{{Role: "user", Content: content}},
+	}, effort, false)
+	request.Metadata = &duckgotypes.Metadata{ToolChoice: duckgotypes.ToolChoice{GenerateImage: true}}
+	return request
+}
+
 func ConvertAPIRequest(apiRequest officialtypes.APIRequest) duckgotypes.ApiRequest {
-	return ConvertAPIRequestWithOptions(apiRequest, "", false)
+	return ConvertAPIRequestWithOptions(apiRequest, apiRequest.ReasoningEffort, apiRequest.WebSearch != nil && *apiRequest.WebSearch)
 }
 
 func ConvertAPIRequestWithOptions(apiRequest officialtypes.APIRequest, reasoningEffort string, webSearch bool) duckgotypes.ApiRequest {
 	inputModel := apiRequest.Model
 	duckgoRequest := duckgotypes.NewApiRequest(inputModel)
-	realModel := inputModel
+	realModel := duckgoRequest.Model
 
 	modelLower := strings.ToLower(inputModel)
 	switch {
@@ -68,7 +84,7 @@ func ConvertAPIRequestWithOptions(apiRequest officialtypes.APIRequest, reasoning
 
 	// Set web search
 	if webSearch {
-		duckgoRequest.Metadata.ToolChoice.WebSearch = true
+		duckgoRequest.Metadata = &duckgotypes.Metadata{ToolChoice: duckgotypes.ToolChoice{WebSearch: true}}
 	}
 
 	for _, message := range apiRequest.Messages {
@@ -80,6 +96,13 @@ func ConvertAPIRequestWithOptions(apiRequest officialtypes.APIRequest, reasoning
 			continue
 		}
 
+		if role == "assistant" && len(message.Parts) > 0 {
+			duckgoRequest.AddAssistantHistory(message.Parts)
+			if duckgoRequest.Metadata == nil {
+				duckgoRequest.Metadata = &duckgotypes.Metadata{}
+			}
+			continue
+		}
 		parts := extractContentParts(message.Content)
 		if len(parts) > 0 {
 			duckgoRequest.AddMessageWithParts(role, parts)

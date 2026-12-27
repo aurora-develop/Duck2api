@@ -34,7 +34,7 @@ Duck2API 提供与 OpenAI API 完全兼容的接口，底层使用 DuckDuckGo AI
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `model` | string | 是 | 模型名称，见 [支持的模型](#支持的模型) |
+| `model` | string | 否 | 默认 `gpt-6-luna`，见 [支持的模型](#支持的模型) |
 | `messages` | array | 是 | 消息数组 |
 | `stream` | boolean | 否 | 是否流式输出，默认 `false` |
 | `reasoning_effort` | string | 否 | 推理深度：`none`/`low`/`medium`/`high` |
@@ -42,6 +42,10 @@ Duck2API 提供与 OpenAI API 完全兼容的接口，底层使用 DuckDuckGo AI
 | `file_ids` | string[] | 否 | 文件 ID 列表（使用已上传的文件作为上下文） |
 
 ### Messages 结构
+
+推理摘要位于 `choices[0].message.reasoning_content` 或流式 `delta.reasoning_content`。`content` 只包含答案。输出 token 统计包含摘要和答案。
+
+搜索回答用 `[1][4]` 这样的编号标出引用。`annotations[].url_citation` 提供标题、链接和正文中的字符起止位置，结束位置为开区间。`sources` 保存独立的来源事件。下一轮请求可带回完整的助手消息，`parts` 包含工具调用、结果和原始引用。流式模式在 `finish_reason: "stop"` 的 `delta` 中提供这些字段。
 
 ```json
 {
@@ -158,10 +162,15 @@ OpenAI Responses API 兼容接口。
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `model` | string | 是 | 模型名称 |
+| `model` | string | 否 | 默认 `gpt-6-luna` |
 | `input` | string/array | 是 | 输入内容 |
 | `instructions` | string | 否 | 系统指令 |
 | `stream` | boolean | 否 | 流式输出 |
+| `reasoning.effort` | string | 否 | 支持 `none`、`low`、`medium`、`high`，顶层 `reasoning_effort` 优先 |
+| `tools` | array | 否 | 支持 `web_search` 和 `web_search_preview`，`tool_choice: "none"` 关闭自动启用 |
+| `web_search` | boolean | 否 | 显式设置优先于 `tools` |
+
+推理摘要位于 `output` 的 `reasoning` 项，流式事件为 `response.reasoning_summary_text.delta`。搜索引用位于 `message` 项的 `content[].annotations`，流式事件为 `response.output_text.annotation.added`。
 
 ### 请求示例
 
@@ -169,7 +178,7 @@ OpenAI Responses API 兼容接口。
 curl http://localhost:8080/v1/responses \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5-mini",
+    "model": "gpt-6-luna",
     "input": "你好",
     "instructions": "你是一个有帮助的助手"
   }'
@@ -188,7 +197,7 @@ curl http://localhost:8080/v1/responses \
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `prompt` | string | 是 | 图像描述 |
-| `model` | string | 否 | 模型，默认 `gpt-5.4-nano` |
+| `model` | string | 否 | 模型，默认 `gpt-6-luna` |
 | `n` | integer | 否 | 生成数量，默认 `1` |
 | `response_format` | string | 否 | `b64_json`（默认） |
 | `reasoning_effort` | string | 否 | 推理深度：`none`/`low`/`medium`/`high`，默认 `none` |
@@ -254,7 +263,7 @@ curl http://localhost:8080/v1/images/edits \
 |------|------|------|------|
 | `image` | string/file | 是 | base64 图片或文件上传 |
 | `prompt` | string | 是 | 编辑指令 |
-| `model` | string | 否 | 模型，默认 `gpt-5.4-nano` |
+| `model` | string | 否 | 模型，默认 `gpt-6-luna` |
 | `reasoning_effort` | string | 否 | 推理深度：`none`/`low`/`medium`/`high` |
 
 ---
@@ -402,16 +411,16 @@ curl http://localhost:8080/v1/audio/transcriptions \
 
 ### `POST /v1/audio/speech`
 
-OpenAI 兼容的文字转语音接口。底层使用 Duck.ai 的 WebRTC + OpenAI Realtime API（`gpt-realtime-mini`）生成语音。
+OpenAI 兼容的文字转语音接口。底层使用 Duck.ai Live 的 WebRTC 会话生成语音。
 
 ### 请求体
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `model` | string | 是 | 模型，如 `tts-1` |
+| `model` | string | 否 | 兼容字段，默认 `tts-1`，实际语音模型由上游选择 |
 | `input` | string | 是 | 要转换的文字 |
-| `voice` | string | 否 | 语音，如 `alloy`，默认 `alloy` |
-| `response_format` | string | 否 | 输出格式：`mp3`（默认）、`wav`、`ogg`、`flac`、`aac` |
+| `voice` | string | 否 | 默认 `voice-1`，旧参数 `alloy` 映射到该默认值，其他音色 ID 原样传递 |
+| `response_format` | string | 否 | 输出格式：`mp3`（默认）、`wav`、`ogg`、`opus`、`flac`、`aac`、`pcm` |
 | `speed` | number | 否 | 语速（暂不支持） |
 
 ### 请求示例
@@ -420,7 +429,7 @@ OpenAI 兼容的文字转语音接口。底层使用 Duck.ai 的 WebRTC + OpenAI
 # MP3 格式
 curl http://localhost:8080/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"你好，世界！","voice":"alloy","response_format":"mp3"}' \
+  -d '{"model":"tts-1","input":"你好，世界！","voice":"voice-1","response_format":"mp3"}' \
   --output speech.mp3
 
 # WAV 格式
@@ -444,18 +453,19 @@ curl http://localhost:8080/v1/audio/speech \
 |------|-------------|
 | mp3 | `audio/mpeg` |
 | wav | `audio/wav` |
-| ogg | `audio/ogg` |
+| ogg / opus | `audio/ogg` |
+| pcm | `audio/pcm` |
 | flac | `audio/flac` |
 | aac | `audio/aac` |
 
 ### 技术实现
 
-1. 通过 WebRTC 连接 Duck.ai 的 OpenAI Realtime API（`gpt-realtime-mini-2025-12-15`）
+1. 通过 Duck.ai Live 交换 WebRTC 会话描述，JSON 请求包含 `sdp` 和 `session.voice`，响应为 `application/sdp`。
 2. 通过 DataChannel 发送文字，接收音频事件
 3. 通过 MediaTrack 接收 AI 语音（Opus 格式）
 4. 使用 FFmpeg 转换为目标格式（需要系统安装 FFmpeg）
 
-> **注意**: 需要系统安装 FFmpeg 才能支持 MP3/WAV/FLAC/AAC 格式转换。OGG/Opus 格式无需 FFmpeg。
+转码失败时返回 Ogg/Opus，请以响应的 `Content-Type` 为准。
 
 ---
 
@@ -525,6 +535,7 @@ curl http://localhost:8080/ping
 
 | 模型 ID | 说明 |
 |---------|------|
+| `gpt-6-luna` | 默认模型，支持推理摘要、联网搜索和图像生成 |
 | `gpt-5.4-nano` | OpenAI GPT-5.4 Nano（推理） |
 | `gpt-5.4-mini` | OpenAI GPT-5.4 Mini（推理） |
 
@@ -578,14 +589,13 @@ socks5://proxy3.example.com:1080
 - 使用 Duck.ai 的 `/duckchat/v1/chat` 端点
 - 通过 `metadata.toolChoice.GenerateImage: true` 启用图像生成
 - SSE 响应中包含 `ui-component` 类型的消息，`data` 字段中包含 `b64Image`（base64 图片数据）
-- 图片格式为 JPEG，以 `data:image/jpeg;base64,...` 形式返回
-- 图片自动缩放到 512px 并转为 WebP 格式发送给 DuckDuckGo
+- 只返回成图，`b64_json` 为纯 Base64。上游提供时一并返回 `title`、`format`、`width`、`height`、`image_model` 和 `generation_duration_ms`。
+- 图像编辑根据文件内容识别 MIME 类型，将原图和编辑指令一起发送。
 
 ### 推理模式原理
 
-- Duck.ai 的推理模型（如 gpt-5.4-mini）支持 `reasoningEffort` 参数
-- 用户传入 `reasoning_effort: "high"/"max"/"xhigh"` 映射为 Duck.ai 的 `"low"`（推理模式）
-- 不传或传其他值映射为 `"none"`（快速模式）
+- `gpt-6-luna` 的快速模式为 `none`，`low`、`medium` 和 `high` 均映射至上游的 `low`。
+- `/v1/messages` 将推理摘要映射到 `thinking` 内容块和 `thinking_delta` 事件。
 
 ### 语音转文字原理
 
@@ -602,4 +612,4 @@ socks5://proxy3.example.com:1080
 - 通过 DataChannel（`duckai-voice-session`）发送文字，接收控制事件
 - 通过 MediaTrack 接收 AI 语音（Opus 格式）
 - 使用 FFmpeg 将 OGG/Opus 转换为用户请求的格式（MP3/WAV/FLAC/AAC）
-- 模型：`gpt-realtime-mini-2025-12-15`
+- 收到 `response.done` 后继续收取音频，等待 `output_audio_buffer.stopped` 和尾包。若缺少停止事件，则在生成结束且音频静默 2 秒后收尾。

@@ -5,13 +5,14 @@ import (
 	"aurora/httpclient/bogdanfinn"
 	"aurora/internal/duckgo"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os/exec"
-	"sync"
-	"time"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pion/rtp"
@@ -27,13 +28,25 @@ type SpeechRequest struct {
 	Speed          float64 `json:"speed,omitempty"`
 }
 
-// ICEServerResponse from Duck.ai
 type ICEServerResponse struct {
-	ICEServers []struct {
-		URLs       []string `json:"urls"`
-		Username   string   `json:"username,omitempty"`
-		Credential string   `json:"credential,omitempty"`
-	} `json:"iceServers"`
+	ICEServers []webrtc.ICEServer `json:"iceServers"`
+}
+
+type liveSessionRequest struct {
+	SDP     string             `json:"sdp"`
+	Session liveSessionOptions `json:"session"`
+}
+
+type liveSessionOptions struct {
+	Voice string `json:"voice"`
+}
+
+func newLiveSessionRequest(sdp, voice string) liveSessionRequest {
+	voice = strings.TrimSpace(voice)
+	if voice == "" || strings.EqualFold(voice, "alloy") {
+		voice = "voice-1"
+	}
+	return liveSessionRequest{SDP: sdp, Session: liveSessionOptions{Voice: voice}}
 }
 
 func (h *Handler) audioSpeech(c *gin.Context) {
@@ -59,16 +72,13 @@ func (h *Handler) audioSpeech(c *gin.Context) {
 	if req.Model == "" {
 		req.Model = "tts-1"
 	}
-	if req.Voice == "" {
-		req.Voice = "alloy"
-	}
 	if req.ResponseFormat == "" {
 		req.ResponseFormat = "mp3"
 	}
 
 	log.Printf("[TTS] Request: input=%d chars, voice=%s, format=%s", len(req.Input), req.Voice, req.ResponseFormat)
 
-	audioData, err := h.generateSpeechWebRTC(req.Input, req.Voice)
+	audioData, err := h.generateSpeechWebRTC(c.Request.Context(), req.Input, req.Voice)
 	if err != nil {
 		log.Printf("[TTS] Error: %v", err)
 		c.JSON(500, gin.H{"error": gin.H{
@@ -113,32 +123,23 @@ func (h *Handler) audioSpeech(c *gin.Context) {
 	c.Data(200, contentType, audioData)
 }
 
-func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error) {
+func (h *Handler) generateSpeechWebRTC(ctx context.Context, text string, voice string) ([]byte, error) {
 	proxyUrl := h.proxy.GetProxyIP()
 	client := bogdanfinn.NewStdClient()
 	if proxyUrl != "" {
-		client.SetProxy(proxyUrl)
+		if err := client.SetProxy(proxyUrl); err != nil {
+			return nil, fmt.Errorf("configure voice proxy: %w", err)
+		}
 	}
 
-	// Step 1: Get ICE servers
 	iceServers, err := h.getICEServers(client, proxyUrl)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ICE servers: %w", err)
 	}
 	log.Printf("[TTS] Got %d ICE servers", len(iceServers))
 
-	// Step 2: Create WebRTC peer connection
-	rtcICEServers := make([]webrtc.ICEServer, 0, len(iceServers))
-	for _, s := range iceServers {
-		rtcICEServers = append(rtcICEServers, webrtc.ICEServer{
-			URLs:       s.URLs,
-			Username:   s.Username,
-			Credential: s.Credential,
-		})
-	}
-
 	config := webrtc.Configuration{
-		ICEServers:         rtcICEServers,
+		ICEServers:         iceServers,
 		ICETransportPolicy: webrtc.ICETransportPolicyRelay,
 	}
 
@@ -148,38 +149,25 @@ func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error
 	}
 	defer peerConnection.Close()
 
-	// Step 3: Collect received audio as RTP packets
-	var audioMu sync.Mutex
-	var rtpPackets []*rtp.Packet
-	audioStarted := make(chan struct{})
-	audioDone := make(chan struct{})
-
-	peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		log.Printf("[TTS] Received track: %s", track.Codec().MimeType)
-		for {
-			rtpPacket, _, err := track.ReadRTP()
-			if err != nil {
-				return
-			}
-			audioMu.Lock()
-			rtpPackets = append(rtpPackets, rtpPacket)
-			audioMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	capture := newSpeechCapture()
+	peerConnection.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		capture.receiveTrack(ctx, track)
+	})
+	peerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		if state == webrtc.ICEConnectionStateFailed {
+			capture.fail(errors.New("voice ICE connection failed"))
 		}
 	})
 
-	peerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-		log.Printf("[TTS] ICE state: %s", state.String())
-	})
-
-	// Step 4: Create DataChannel for control messages
 	dc, err := peerConnection.CreateDataChannel("duckai-voice-session", nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create data channel: %w", err)
 	}
-
+	dc.OnMessage(capture.receiveControl)
+	dc.OnError(capture.fail)
 	dc.OnOpen(func() {
-		log.Printf("[TTS] DataChannel opened, sending text prompt")
-		// Send text as a conversation item
 		msg := map[string]interface{}{
 			"type": "conversation.item.create",
 			"item": map[string]interface{}{
@@ -191,53 +179,15 @@ func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error
 			},
 		}
 		data, _ := json.Marshal(msg)
-		dc.SendText(string(data))
-
-		// Request response
-		respMsg := map[string]interface{}{
-			"type": "response.create",
+		if err := dc.SendText(string(data)); err != nil {
+			capture.fail(err)
+			return
 		}
-		respData, _ := json.Marshal(respMsg)
-		dc.SendText(string(respData))
-	})
-
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if msg.IsString {
-			data := string(msg.Data)
-			if len(data) > 200 {
-				data = data[:200]
-			}
-			log.Printf("[TTS] DC: %s", data)
-
-			// Detect audio start/stop events
-			if bytes.Contains(msg.Data, []byte("output_audio_buffer.started")) {
-				log.Printf("[TTS] Audio output started")
-				select {
-				case <-audioStarted:
-				default:
-					close(audioStarted)
-				}
-			}
-			if bytes.Contains(msg.Data, []byte("output_audio_buffer.stopped")) {
-				log.Printf("[TTS] Audio output stopped")
-				select {
-				case <-audioDone:
-				default:
-					close(audioDone)
-				}
-			}
-			if bytes.Contains(msg.Data, []byte("response.done")) {
-				log.Printf("[TTS] Response done")
-				select {
-				case <-audioDone:
-				default:
-					close(audioDone)
-				}
-			}
+		if err := dc.SendText(`{"type":"response.create"}`); err != nil {
+			capture.fail(err)
 		}
 	})
 
-	// Step 5: Add a dummy audio track (we need one for the SDP offer)
 	opusTrack, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
 		"audio", "duck2api-tts",
@@ -249,7 +199,6 @@ func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error
 		return nil, fmt.Errorf("failed to add track: %w", err)
 	}
 
-	// Step 6: Create SDP offer
 	offer, err := peerConnection.CreateOffer(nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create offer: %w", err)
@@ -259,14 +208,15 @@ func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error
 		return nil, fmt.Errorf("failed to set local description: %w", err)
 	}
 
-	// Step 7: Send SDP offer to Duck.ai session endpoint
-	sdpAnswer, err := h.sendSDPOffer(client, proxyUrl, offer.SDP)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sdpAnswer, err := h.sendSDPOffer(client, proxyUrl, newLiveSessionRequest(offer.SDP, voice))
 	if err != nil {
 		return nil, fmt.Errorf("failed to send SDP offer: %w", err)
 	}
 	log.Printf("[TTS] Got SDP answer, length: %d", len(sdpAnswer))
 
-	// Step 8: Set remote description
 	err = peerConnection.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeAnswer,
 		SDP:  sdpAnswer,
@@ -275,49 +225,29 @@ func (h *Handler) generateSpeechWebRTC(text string, voice string) ([]byte, error
 		return nil, fmt.Errorf("failed to set remote description: %w", err)
 	}
 
-	// Step 9: Wait for AI to start sending audio, then wait for it to finish
-	log.Printf("[TTS] Waiting for AI response...")
-
-	// Wait for audio to start (max 15s)
-	select {
-	case <-audioStarted:
-		log.Printf("[TTS] Audio started, collecting...")
-	case <-time.After(15 * time.Second):
-		return nil, fmt.Errorf("TTS timeout - AI did not start responding")
-	}
-
-	// Wait for audio to finish (max 30s)
-	select {
-	case <-audioDone:
-		log.Printf("[TTS] Audio finished")
-	case <-time.After(30 * time.Second):
-		log.Printf("[TTS] Audio timeout, using what we have")
-	}
-
-	// Small delay to collect trailing packets
-	time.Sleep(500 * time.Millisecond)
-	// Step 10: Wrap Opus frames in OGG container
-	audioMu.Lock()
-	oggData := wrapOpusInOGG(rtpPackets)
-	audioMu.Unlock()
-
-	log.Printf("[TTS] Generated %d bytes of OGG/Opus audio", len(oggData))
-	return oggData, nil
+	return capture.collect(ctx)
 }
 
-func (h *Handler) getICEServers(client httpclient.AuroraHttpClient, proxyUrl string) ([]struct {
-	URLs       []string `json:"urls"`
-	Username   string   `json:"username,omitempty"`
-	Credential string   `json:"credential,omitempty"`
-}, error) {
+func liveHeaders(method httpclient.HttpMethod) httpclient.AuroraHeaders {
+	header := httpclient.AuroraHeaders{
+		"accept":          "*/*",
+		"accept-language": duckgo.AcceptLanguage,
+		"priority":        "u=1, i",
+	}
+	if method == httpclient.POST {
+		header.Set("content-type", "application/json")
+		header.Set("origin", "https://duck.ai")
+	}
+	return header
+}
+
+func (h *Handler) getICEServers(client httpclient.AuroraHttpClient, proxyUrl string) ([]webrtc.ICEServer, error) {
 	token, err := duckgo.InitXVQD(client, proxyUrl)
 	if err != nil {
 		return nil, err
 	}
 
-	header := make(httpclient.AuroraHeaders)
-	header.Set("accept", "*/*")
-	header.Set("origin", "https://duck.ai")
+	header := liveHeaders(httpclient.GET)
 	header.Set("referer", "https://duck.ai/")
 	header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36")
 	header.Set("x-vqd-hash-1", token)
@@ -333,20 +263,28 @@ func (h *Handler) getICEServers(client httpclient.AuroraHttpClient, proxyUrl str
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("ICE servers returned %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("ICE servers returned %d", resp.StatusCode)
 	}
+	return decodeICEServers(resp.Body)
+}
 
+func decodeICEServers(body io.Reader) ([]webrtc.ICEServer, error) {
 	var result ICEServerResponse
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&result); err != nil {
 		return nil, err
 	}
-
+	if len(result.ICEServers) == 0 {
+		return nil, errors.New("voice session returned no ICE servers")
+	}
 	return result.ICEServers, nil
 }
 
-func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl string, sdp string) (string, error) {
+func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl string, request liveSessionRequest) (string, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return "", err
+	}
 	// Retry loop for VQD challenge
 	maxRetries := 3
 	for i := 0; i <= maxRetries; i++ {
@@ -355,10 +293,7 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 			return "", err
 		}
 
-		header := make(httpclient.AuroraHeaders)
-		header.Set("Content-Type", "application/sdp")
-		header.Set("accept", "*/*")
-		header.Set("origin", "https://duck.ai")
+		header := liveHeaders(httpclient.POST)
 		header.Set("referer", "https://duck.ai/")
 		header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36")
 		header.Set("x-vqd-hash-1", token)
@@ -368,13 +303,16 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 			header.Set("x-fe-version", feVersion)
 		}
 
-		resp, err := client.Request(httpclient.POST, "https://duck.ai/duckchat/v1/session", header, nil, bytes.NewReader([]byte(sdp)))
+		resp, err := client.Request(httpclient.POST, "https://duck.ai/duckchat/v1/session", header, nil, bytes.NewReader(payload))
 		if err != nil {
 			return "", err
 		}
 
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
+		if err != nil {
+			return "", err
+		}
 
 		// Handle 418 (challenge) - reset VQD and retry
 		if resp.StatusCode == 418 || resp.StatusCode == 429 {
@@ -384,10 +322,10 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 		}
 
 		if resp.StatusCode != 200 {
-			return "", fmt.Errorf("session returned %d: %s", resp.StatusCode, string(body))
+			return "", fmt.Errorf("session returned %d", resp.StatusCode)
 		}
 
-		return string(body), nil
+		return decodeSDPAnswer(body)
 	}
 
 	return "", fmt.Errorf("session failed after %d retries", maxRetries)
@@ -395,19 +333,34 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 
 func wrapOpusInOGG(packets []*rtp.Packet) []byte {
 	ogg := newOGGWriter(0x12345678)
-	for _, pkt := range packets {
-		if len(pkt.Payload) > 0 {
-			ogg.writeOpusFrame(pkt.Payload)
-		}
+	for index, pkt := range packets {
+		ogg.writeOpusFrame(pkt.Payload, index == len(packets)-1)
 	}
 	return ogg.bytes()
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
+func decodeSDPAnswer(body []byte) (string, error) {
+	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(body)}
+	parsed, err := answer.Unmarshal()
+	if err != nil {
+		return "", errors.New("invalid voice SDP answer")
 	}
-	return b
+	var audio, channel bool
+	for _, media := range parsed.MediaDescriptions {
+		if media.MediaName.Port.Value == 0 {
+			continue
+		}
+		switch media.MediaName.Media {
+		case "audio":
+			audio = true
+		case "application":
+			channel = true
+		}
+	}
+	if !audio || !channel {
+		return "", errors.New("voice SDP answer requires audio and data channel")
+	}
+	return answer.SDP, nil
 }
 
 // convertAudio converts OGG/Opus to the target format using FFmpeg

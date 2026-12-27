@@ -1,8 +1,4 @@
 // Package anthropic provides types and converters for the Anthropic Messages API
-// (the native protocol used by Claude Code). DuckDuckGo's upstream only returns
-// plain text, so every Anthropic-specific concept (content blocks, tool_use,
-// thinking, system prompts) is translated to/from the internal OpenAI-shaped
-// representation that the rest of the proxy already speaks.
 package anthropic
 
 import (

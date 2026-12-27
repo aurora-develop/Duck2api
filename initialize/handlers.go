@@ -8,9 +8,7 @@ import (
 	duckgotypes "aurora/typings/duckgo"
 	officialtypes "aurora/typings/official"
 	"aurora/util"
-	"bufio"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -74,6 +72,7 @@ func (h *Handler) duckduckgo(c *gin.Context) {
 	cacheCreation, cacheRead := util.RecordCache(promptHash, inputTokens)
 	cachedTokens := cacheRead // a cache hit is what gets reported in usage
 
+	start := time.Now()
 	translated_request, response, err := h.startDuckDuckGoRequest(original_request)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
@@ -95,7 +94,6 @@ func (h *Handler) duckduckgo(c *gin.Context) {
 		return
 	}
 
-	start := time.Now()
 	stats := duckgo.HandlerStats{
 		Start:        start,
 		PromptTokens: inputTokens,
@@ -118,16 +116,7 @@ func (h *Handler) duckduckgo(c *gin.Context) {
 		return
 	}
 	if !original_request.Stream {
-		c.JSON(200, officialtypes.NewChatCompletionFull(
-			result.Text,
-			translated_request.Model,
-			int64(inputTokens),
-			int64(result.OutputTokens),
-			int64(cachedTokens),
-			result.TTFTMs,
-			result.TotalMs,
-			effort,
-		))
+		c.JSON(200, result.ChatCompletion(translated_request.Model, stats))
 	} else {
 		c.String(200, "data: [DONE]\n\n")
 	}
@@ -137,7 +126,7 @@ func (h *Handler) duckduckgo(c *gin.Context) {
 func messagesText(messages []officialtypes.ApiMessage) string {
 	var sb strings.Builder
 	for _, msg := range messages {
-		sb.WriteString(util.MessageText(msg.Content))
+		sb.WriteString(util.MessageText(msg.EffectiveContent()))
 		sb.WriteString("\n")
 	}
 	return sb.String()
@@ -170,13 +159,12 @@ func (h *Handler) responses(c *gin.Context) {
 	}
 
 	// Resolve thinking effort: request field takes precedence, then CLAUDE_CODE_EFFORT_LEVEL env.
-	effort := responseRequest.ReasoningEffort
+	chatRequest := responseRequest.ToChatCompletionRequest()
+	effort := chatRequest.ReasoningEffort
 	if effort == "" {
 		effort = os.Getenv("CLAUDE_CODE_EFFORT_LEVEL")
-		responseRequest.ReasoningEffort = effort
 	}
 
-	chatRequest := responseRequest.ToChatCompletionRequest()
 	chatRequest.ReasoningEffort = effort
 
 	// Input token counting + prompt-cache simulation.
@@ -189,6 +177,7 @@ func (h *Handler) responses(c *gin.Context) {
 	// before the first chunk is flushed (works for both stream and non-stream).
 	setCacheHeaders(c, promptHash, cacheCreation, cacheRead)
 
+	start := time.Now()
 	translatedRequest, response, err := h.startDuckDuckGoRequest(chatRequest)
 	if err != nil {
 		c.JSON(500, gin.H{
@@ -204,10 +193,6 @@ func (h *Handler) responses(c *gin.Context) {
 		return
 	}
 
-	// Cache breakdown is known before streaming; set before first flush.
-	setCacheHeaders(c, promptHash, cacheCreation, cacheRead)
-
-	start := time.Now()
 	stats := duckgo.HandlerStats{
 		Start:        start,
 		PromptTokens: inputTokens,
@@ -216,9 +201,7 @@ func (h *Handler) responses(c *gin.Context) {
 	}
 
 	if responseRequest.Stream {
-		result := handleResponsesStream(c, response.Body, translatedRequest.Model, stats)
-		c.Header("X-TTFT-Ms", fmt.Sprintf("%d", result.ttftMs))
-		c.Header("X-Total-Time-Ms", fmt.Sprintf("%d", result.totalMs))
+		handleResponsesStream(c, response.Body, translatedRequest.Model, stats)
 		return
 	}
 
@@ -226,16 +209,9 @@ func (h *Handler) responses(c *gin.Context) {
 	c.Header("X-TTFT-Ms", fmt.Sprintf("%d", result.TTFTMs))
 	c.Header("X-Total-Time-Ms", fmt.Sprintf("%d", result.TotalMs))
 
-	c.JSON(http.StatusOK, officialtypes.NewResponseAPIFull(
-		result.Text,
-		translatedRequest.Model,
-		int64(inputTokens),
-		int64(result.OutputTokens),
-		int64(cachedTokens),
-		result.TTFTMs,
-		result.TotalMs,
-		effort,
-	))
+	if result.Err == nil {
+		c.JSON(http.StatusOK, completeResponse(result, translatedRequest.Model, stats))
+	}
 }
 
 func (h *Handler) startDuckDuckGoRequest(originalRequest officialtypes.APIRequest) (duckgotypes.ApiRequest, *http.Response, error) {
@@ -246,15 +222,7 @@ func (h *Handler) startDuckDuckGoRequest(originalRequest officialtypes.APIReques
 		return duckgotypes.ApiRequest{}, nil, err
 	}
 
-	reasoningEffort := originalRequest.ReasoningEffort
-	webSearch := originalRequest.WebSearch != nil && *originalRequest.WebSearch
-
-	translatedRequest := duckgoConvert.ConvertAPIRequestWithOptions(originalRequest, reasoningEffort, webSearch)
-
-	// Debug: log request
-	reqJSON, _ := json.Marshal(translatedRequest)
-	log.Printf("[DEBUG] DuckDuckGo request: %s", truncateStr(string(reqJSON), 2000))
-
+	translatedRequest := duckgoConvert.ConvertAPIRequest(originalRequest)
 	response, err := duckgo.POSTconversation(client, translatedRequest, token, proxyUrl)
 	if err != nil {
 		return duckgotypes.ApiRequest{}, nil, err
@@ -262,135 +230,102 @@ func (h *Handler) startDuckDuckGoRequest(originalRequest officialtypes.APIReques
 	return translatedRequest, response, nil
 }
 
-func truncateStr(s string, n int) string {
-	if len(s) <= n {
-		return s
+func responseSummary(text string) officialtypes.ResponseOutput {
+	return officialtypes.ResponseOutput{
+		ID: "rs_" + util.RandomHexadecimalString(), Type: "reasoning", Status: "completed",
+		Summary: []officialtypes.SummaryPart{{Type: "summary_text", Text: text}},
 	}
-	return s[:n] + "..."
 }
 
-// responsesStreamResult holds output-side telemetry for a streamed response.
-type responsesStreamResult struct {
-	text         string
-	outputTokens int
-	ttftMs       int64
-	totalMs      int64
+func completeResponse(result duckgo.StreamResult, model string, stats duckgo.HandlerStats) officialtypes.ResponseAPI {
+	response := officialtypes.NewResponseAPIFull(result.Text, model, int64(stats.PromptTokens), int64(result.OutputTokens),
+		int64(stats.CachedTokens), result.TTFTMs, result.TotalMs, stats.Effort)
+	part := &response.Output[0].Content[0]
+	response.Output[0].Parts = result.Parts
+	for _, annotation := range result.Annotations {
+		part.Annotations = append(part.Annotations, officialtypes.ResponseAnnotation{Type: annotation.Type, URLCitation: annotation.URLCitation})
+	}
+	response.Sources = result.Sources
+	if result.Summary != "" {
+		response.Output = append([]officialtypes.ResponseOutput{responseSummary(result.Summary)}, response.Output...)
+	}
+	return response
 }
 
-// handleResponsesStream reads DuckDuckGo's text SSE and emits real Response API
-// SSE events (response.created → output_item.added → content_part.added →
-// output_text.delta per token → output_text.done → content_part.done →
-// output_item.done → response.completed).
-func handleResponsesStream(c *gin.Context, body io.ReadCloser, model string, stats duckgo.HandlerStats) responsesStreamResult {
-	defer body.Close()
-
-	reader := bufio.NewReader(body)
+func handleResponsesStream(c *gin.Context, body io.Reader, model string, stats duckgo.HandlerStats) duckgo.StreamResult {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-
-	// Pre-build the response shells.
+	sequence := 0
+	send := func(event officialtypes.ResponseStreamEvent) error {
+		sequence++
+		event.Sequence = sequence
+		_, err := c.Writer.WriteString("event: " + event.Type + "\ndata: " + event.String() + "\n\n")
+		c.Writer.Flush()
+		return err
+	}
 	inProgress := officialtypes.NewResponseAPIWithModel("", model)
 	inProgress.Status = "in_progress"
 	inProgress.Output = []officialtypes.ResponseOutput{}
 	inProgress.Usage = officialtypes.ResponseUsage{InputTokens: stats.PromptTokens}
+	send(officialtypes.ResponseStreamEvent{Type: "response.created", Response: &inProgress})
 
+	var reasoning *officialtypes.ResponseOutput
+	var summary strings.Builder
 	output := officialtypes.NewResponseOutput("")
 	output.Status = "in_progress"
-	part := officialtypes.ResponseOutputContent{
-		Type:        "output_text",
-		Text:        "",
-		Annotations: []interface{}{},
+	messageStarted := false
+	index := 0
+	startMessage := func() {
+		if messageStarted {
+			return
+		}
+		messageStarted = true
+		if reasoning != nil {
+			reasoning.Status = "completed"
+			reasoning.Summary[0].Text = summary.String()
+			send(officialtypes.ResponseStreamEvent{Type: "response.reasoning_summary_text.done", ItemID: reasoning.ID, OutputIndex: &index, SummaryIndex: new(0), Text: summary.String()})
+			send(officialtypes.ResponseStreamEvent{Type: "response.reasoning_summary_part.done", ItemID: reasoning.ID, OutputIndex: &index, SummaryIndex: new(0), Part: reasoning.Summary[0]})
+			send(officialtypes.ResponseStreamEvent{Type: "response.output_item.done", Item: reasoning, OutputIndex: &index})
+			index++
+		}
+		send(officialtypes.ResponseStreamEvent{Type: "response.output_item.added", OutputIndex: &index, Item: &output})
+		send(officialtypes.ResponseStreamEvent{Type: "response.content_part.added", OutputIndex: &index, ItemID: output.ID, ContentIndex: new(0), Part: output.Content[0]})
 	}
-
-	// response.created
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.created", Sequence: 1, Response: &inProgress})
-	// response.output_item.added
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.output_item.added", Sequence: 2, OutputIndex: 0, Item: &output})
-	// response.content_part.added
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.content_part.added", Sequence: 3, ItemID: output.ID, OutputIndex: 0, ContentIndex: 0, Part: part})
-
-	var sb strings.Builder
-	var firstTokenSet bool
-	var ttftMs int64
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
+	result := duckgo.ReadStream(body, stats.Start, func(delta officialtypes.Delta) error {
+		if delta.ReasoningContent != "" {
+			if reasoning == nil {
+				item := responseSummary("")
+				item.Status = "in_progress"
+				reasoning = &item
+				send(officialtypes.ResponseStreamEvent{Type: "response.output_item.added", OutputIndex: &index, Item: reasoning})
+				send(officialtypes.ResponseStreamEvent{Type: "response.reasoning_summary_part.added", OutputIndex: &index, ItemID: item.ID, SummaryIndex: new(0), Part: item.Summary[0]})
 			}
-			return responsesStreamResult{}
+			summary.WriteString(delta.ReasoningContent)
+			return send(officialtypes.ResponseStreamEvent{Type: "response.reasoning_summary_text.delta", OutputIndex: &index, ItemID: reasoning.ID, SummaryIndex: new(0), Delta: delta.ReasoningContent})
 		}
-		if len(line) < 6 {
-			continue
-		}
-		line = line[6:] // strip "data: "
-		if strings.HasPrefix(line, "[DONE]") {
-			continue
-		}
-
-		var delta struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal([]byte(line), &delta); err != nil {
-			continue
-		}
-		if delta.Message == "" {
-			continue
-		}
-
-		sb.WriteString(delta.Message)
-		if !firstTokenSet {
-			firstTokenSet = true
-			ttftMs = time.Since(stats.Start).Milliseconds()
-		}
-
-		// response.output_text.delta
-		writeRespEvent(c, officialtypes.ResponseStreamEvent{
-			Type:         "response.output_text.delta",
-			Sequence:     0,
-			ItemID:       output.ID,
-			OutputIndex:  0,
-			ContentIndex: 0,
-			Delta:        delta.Message,
-		})
+		startMessage()
+		return send(officialtypes.ResponseStreamEvent{Type: "response.output_text.delta", OutputIndex: &index, ItemID: output.ID, ContentIndex: new(0), Delta: delta.Content})
+	})
+	if result.Err != nil {
+		inProgress.Status = "failed"
+		inProgress.Error = gin.H{"code": "server_error", "message": "Duck.ai stream failed"}
+		send(officialtypes.ResponseStreamEvent{Type: "response.failed", Response: &inProgress})
+		return result
 	}
-
-	fullText := sb.String()
-	outputTokens := util.CountToken(fullText)
-	totalMs := time.Since(stats.Start).Milliseconds()
-
-	donePart := officialtypes.ResponseOutputContent{
-		Type:        "output_text",
-		Text:        fullText,
-		Annotations: []interface{}{},
+	startMessage()
+	completed := completeResponse(result, model, stats)
+	if reasoning != nil {
+		completed.Output[0].ID = reasoning.ID
 	}
-	completed := officialtypes.NewResponseAPIFull(fullText, model, int64(stats.PromptTokens), int64(outputTokens), int64(stats.CachedTokens), ttftMs, totalMs, stats.Effort)
-
-	// response.output_text.done
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.output_text.done", Sequence: 0, ItemID: output.ID, OutputIndex: 0, ContentIndex: 0, Text: fullText})
-	// response.content_part.done
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.content_part.done", Sequence: 0, ItemID: output.ID, OutputIndex: 0, ContentIndex: 0, Part: donePart})
-	// response.output_item.done
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.output_item.done", Sequence: 0, OutputIndex: 0, Item: &completed.Output[0]})
-	// response.completed
-	writeRespEvent(c, officialtypes.ResponseStreamEvent{Type: "response.completed", Sequence: 0, Response: &completed})
-	c.Writer.Flush()
-
-	return responsesStreamResult{
-		text:         fullText,
-		outputTokens: outputTokens,
-		ttftMs:       ttftMs,
-		totalMs:      totalMs,
+	part := completed.Output[index].Content[0]
+	for idx, annotation := range part.Annotations {
+		send(officialtypes.ResponseStreamEvent{Type: "response.output_text.annotation.added", OutputIndex: &index, ItemID: output.ID, ContentIndex: new(0), AnnotationIndex: &idx, Annotation: &annotation})
 	}
-}
-
-// writeRespEvent serializes a Response API SSE event and writes it to the client.
-func writeRespEvent(c *gin.Context, event officialtypes.ResponseStreamEvent) {
-	c.Writer.WriteString("event: " + event.Type + "\n")
-	c.Writer.WriteString("data: " + event.String() + "\n\n")
-	c.Writer.Flush()
+	send(officialtypes.ResponseStreamEvent{Type: "response.output_text.done", OutputIndex: &index, ItemID: output.ID, ContentIndex: new(0), Text: result.Text})
+	send(officialtypes.ResponseStreamEvent{Type: "response.content_part.done", OutputIndex: &index, ItemID: output.ID, ContentIndex: new(0), Part: part})
+	send(officialtypes.ResponseStreamEvent{Type: "response.output_item.done", OutputIndex: &index, Item: &completed.Output[index]})
+	send(officialtypes.ResponseStreamEvent{Type: "response.completed", Response: &completed})
+	return result
 }
 
 func (h *Handler) imageGenerations(c *gin.Context) {
@@ -415,24 +350,10 @@ func (h *Handler) imageGenerations(c *gin.Context) {
 		return
 	}
 
-	if req.N == 0 {
-		req.N = 1
-	}
+	h.requestImage(c, req.Model, req.Prompt, req.ReasoningEffort)
+}
 
-	// Build a chat request with image generation enabled
-	model := req.Model
-	if model == "" {
-		model = "gpt-5.4-nano"
-	}
-
-	chatReq := officialtypes.APIRequest{
-		Model: model,
-		Messages: []officialtypes.ApiMessage{
-			{Role: "user", Content: req.Prompt},
-		},
-		Stream: false,
-	}
-
+func (h *Handler) requestImage(c *gin.Context, model string, content any, effort string) {
 	proxyUrl := h.proxy.GetProxyIP()
 	client := bogdanfinn.NewStdClient()
 	token, err := duckgo.InitXVQD(client, proxyUrl)
@@ -445,8 +366,7 @@ func (h *Handler) imageGenerations(c *gin.Context) {
 		return
 	}
 
-	translatedRequest := duckgoConvert.ConvertAPIRequestWithOptions(chatReq, req.ReasoningEffort, false)
-	translatedRequest.Metadata.ToolChoice.GenerateImage = true
+	translatedRequest := duckgoConvert.ImageRequest(model, content, effort)
 
 	response, err := duckgo.POSTconversation(client, translatedRequest, token, proxyUrl)
 	if err != nil {
@@ -468,18 +388,10 @@ func (h *Handler) imageGenerations(c *gin.Context) {
 		return
 	}
 
-	result := duckgo.ReadImageResponse(response)
+	writeImageResponse(c, duckgo.ReadImageResponse(response))
+}
 
-	if len(result.Images) == 0 {
-		c.JSON(500, gin.H{"error": gin.H{
-			"message": "No images were generated",
-			"type":    "internal_server_error",
-			"code":    "no_images",
-		}})
-		return
-	}
-
-	// Build OpenAI-compatible response
+func writeImageResponse(c *gin.Context, result duckgo.ImageResult) {
 	imageData := make([]officialtypes.ImageData, 0, len(result.Images))
 	for _, img := range result.Images {
 		b64 := img.Result
@@ -489,12 +401,26 @@ func (h *Handler) imageGenerations(c *gin.Context) {
 		if b64 == "" {
 			continue
 		}
-		imageData = append(imageData, officialtypes.ImageData{
-			B64JSON:       b64,
-			RevisedPrompt: result.Text,
-		})
+		item := officialtypes.ImageData{B64JSON: b64, RevisedPrompt: result.Text, Format: img.Format, Width: img.Width, Height: img.Height}
+		if img.Data != nil {
+			item.Title = img.Data.Title
+			item.ImageModel = img.Data.ImageModelDisplayName
+			item.GenerationDurationMs = img.Data.GenerationDurationMs
+			if item.GenerationDurationMs > 0 {
+				c.Writer.Header().Add("Server-Timing", fmt.Sprintf("image;dur=%d", item.GenerationDurationMs))
+			}
+		}
+		imageData = append(imageData, item)
 	}
 
+	if len(imageData) == 0 {
+		c.JSON(500, gin.H{"error": gin.H{
+			"message": "No images were generated",
+			"type":    "internal_server_error",
+			"code":    "no_images",
+		}})
+		return
+	}
 	c.JSON(200, officialtypes.ImageGenerationResponse{
 		Created: time.Now().Unix(),
 		Data:    imageData,
@@ -532,9 +458,6 @@ func (h *Handler) imageEdits(c *gin.Context) {
 	}
 
 	model := c.Request.FormValue("model")
-	if model == "" {
-		model = "gpt-5.4-nano"
-	}
 
 	// Read image file
 	file, _, err := c.Request.FormFile("image")
@@ -559,8 +482,7 @@ func (h *Handler) imageEdits(c *gin.Context) {
 		return
 	}
 
-	imageB64 := base64.StdEncoding.EncodeToString(imageBytes)
-	h.doImageEdit(c, prompt, model, imageB64, "")
+	h.doImageEdit(c, prompt, model, imageBytes, c.Request.FormValue("reasoning_effort"))
 }
 
 func (h *Handler) handleImageEditJSON(c *gin.Context, req officialtypes.ImageEditRequest) {
@@ -584,91 +506,25 @@ func (h *Handler) handleImageEditJSON(c *gin.Context, req officialtypes.ImageEdi
 		return
 	}
 
-	model := req.Model
-	if model == "" {
-		model = "gpt-5.4-nano"
+	encoded := strings.TrimSpace(req.Image)
+	if strings.HasPrefix(encoded, "data:") {
+		_, encoded, _ = strings.Cut(encoded, ",")
 	}
-
-	h.doImageEdit(c, req.Prompt, model, req.Image, req.ReasoningEffort)
+	imageBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid base64 image", "type": "invalid_request_error", "param": "image"}})
+		return
+	}
+	h.doImageEdit(c, req.Prompt, req.Model, imageBytes, req.ReasoningEffort)
 }
 
-func (h *Handler) doImageEdit(c *gin.Context, prompt string, model string, imageB64 string, reasoningEffort string) {
-	// Build the prompt with image context
-	editPrompt := prompt
-
-	chatReq := officialtypes.APIRequest{
-		Model: model,
-		Messages: []officialtypes.ApiMessage{
-			{Role: "user", Content: editPrompt},
-		},
-		Stream: false,
-	}
-
-	proxyUrl := h.proxy.GetProxyIP()
-	client := bogdanfinn.NewStdClient()
-	token, err := duckgo.InitXVQD(client, proxyUrl)
-	if err != nil {
-		c.JSON(500, gin.H{"error": gin.H{
-			"message": "Failed to initialize VQD token",
-			"type":    "internal_server_error",
-			"code":    err.Error(),
-		}})
+func (h *Handler) doImageEdit(c *gin.Context, prompt, model string, imageBytes []byte, effort string) {
+	mimeType := http.DetectContentType(imageBytes)
+	if !strings.HasPrefix(mimeType, "image/") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Expected image data", "type": "invalid_request_error", "param": "image"}})
 		return
 	}
-
-	translatedRequest := duckgoConvert.ConvertAPIRequestWithOptions(chatReq, reasoningEffort, false)
-	translatedRequest.Metadata.ToolChoice.GenerateImage = true
-
-	response, err := duckgo.POSTconversation(client, translatedRequest, token, proxyUrl)
-	if err != nil {
-		c.JSON(500, gin.H{"error": gin.H{
-			"message": "Failed to edit image",
-			"type":    "internal_server_error",
-			"code":    err.Error(),
-		}})
-		return
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode != 200 {
-		c.JSON(response.StatusCode, gin.H{"error": gin.H{
-			"message": duckgo.ReadResponseError(response).Error(),
-			"type":    "api_error",
-			"code":    "upstream_error",
-		}})
-		return
-	}
-
-	result := duckgo.ReadImageResponse(response)
-
-	if len(result.Images) == 0 {
-		c.JSON(500, gin.H{"error": gin.H{
-			"message": "No images were generated",
-			"type":    "internal_server_error",
-			"code":    "no_images",
-		}})
-		return
-	}
-
-	imageData := make([]officialtypes.ImageData, 0, len(result.Images))
-	for _, img := range result.Images {
-		b64 := img.Result
-		if b64 == "" && img.Data != nil {
-			b64 = img.Data.B64Image
-		}
-		if b64 == "" {
-			continue
-		}
-		imageData = append(imageData, officialtypes.ImageData{
-			B64JSON:       b64,
-			RevisedPrompt: result.Text,
-		})
-	}
-
-	c.JSON(200, officialtypes.ImageGenerationResponse{
-		Created: time.Now().Unix(),
-		Data:    imageData,
-	})
+	h.requestImage(c, model, duckgoConvert.ImageEditContent(prompt, mimeType, imageBytes), effort)
 }
 
 func (h *Handler) engines(c *gin.Context) {

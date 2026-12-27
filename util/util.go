@@ -1,55 +1,51 @@
 package util
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
-	"math/rand"
 	"strings"
 	"sync"
 	"time"
 
 	officialtypes "aurora/typings/official"
 
-	"github.com/pkoukk/tiktoken-go"
+	"github.com/tiktoken-go/tokenizer"
 )
 
-func RandomLanguage() string {
-	// 初始化随机数生成器
-	rand.Seed(time.Now().UnixNano())
-	// 语言列表
-	languages := []string{"af", "am", "ar-sa", "as", "az-Latn", "be", "bg", "bn-BD", "bn-IN", "bs", "ca", "ca-ES-valencia", "cs", "cy", "da", "de", "de-de", "el", "en-GB", "en-US", "es", "es-ES", "es-US", "es-MX", "et", "eu", "fa", "fi", "fil-Latn", "fr", "fr-FR", "fr-CA", "ga", "gd-Latn", "gl", "gu", "ha-Latn", "he", "hi", "hr", "hu", "hy", "id", "ig-Latn", "is", "it", "it-it", "ja", "ka", "kk", "km", "kn", "ko", "kok", "ku-Arab", "ky-Cyrl", "lb", "lt", "lv", "mi-Latn", "mk", "ml", "mn-Cyrl", "mr", "ms", "mt", "nb", "ne", "nl", "nl-BE", "nn", "nso", "or", "pa", "pa-Arab", "pl", "prs-Arab", "pt-BR", "pt-PT", "qut-Latn", "quz", "ro", "ru", "rw", "sd-Arab", "si", "sk", "sl", "sq", "sr-Cyrl-BA", "sr-Cyrl-RS", "sr-Latn-RS", "sv", "sw", "ta", "te", "tg-Cyrl", "th", "ti", "tk-Latn", "tn", "tr", "tt-Cyrl", "ug-Arab", "uk", "ur", "uz-Latn", "vi", "wo", "xh", "yo-Latn", "zh-Hans", "zh-Hant", "zu"}
-	// 随机选择一个语言
-	randomIndex := rand.Intn(len(languages))
-	return languages[randomIndex]
+func RandomHexadecimalString() string {
+	var data [8]byte
+	rand.Read(data[:])
+	return hex.EncodeToString(data[:])
 }
 
-func RandomHexadecimalString() string {
-	rand.Seed(time.Now().UnixNano())
-	const charset = "0123456789abcdef"
-	const length = 16 // The length of the string you want to generate
-	b := make([]byte, length)
-	for i := range b {
-		b[i] = charset[rand.Intn(len(charset))]
-	}
-	return string(b)
-}
+var tokenEncoder = sync.OnceValues(func() (tokenizer.Codec, error) {
+	return tokenizer.Get(tokenizer.O200kBase)
+})
+
 func CountToken(input string) int {
-	encoding := "gpt-4o-mini"
-	tkm, err := tiktoken.EncodingForModel(encoding)
-	if err != nil {
-		slog.Warn("tiktoken.EncodingForModel error", "err", err)
+	if input == "" {
 		return 0
 	}
-	token := tkm.Encode(input, nil, nil)
-	return len(token)
+	encoder, err := tokenEncoder()
+	if err != nil {
+		slog.Error("initialize tokenizer", "err", err)
+		return 0
+	}
+	count, err := encoder.Count(input)
+	if err != nil {
+		slog.Warn("count tokens", "err", err)
+		return 0
+	}
+	return count
 }
 
 // CountMessagesTokens counts input tokens for an array of API messages.
 func CountMessagesTokens(messages []officialtypes.ApiMessage) int {
 	var sb strings.Builder
 	for _, msg := range messages {
-		sb.WriteString(MessageText(msg.Content))
+		sb.WriteString(MessageText(msg.EffectiveContent()))
 		sb.WriteString("\n")
 	}
 	return CountToken(sb.String())

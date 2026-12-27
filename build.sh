@@ -1,8 +1,6 @@
 #!/bin/bash
 
-export GOPROXY=https://goproxy.io
-
-go get
+set -euo pipefail
 
 export CGO_ENABLED=0
 PKG=duck2api
@@ -13,13 +11,13 @@ targets=(
     "darwin/amd64"
     "windows/386"
     "linux/386"
-    "darwin/386"
+    "darwin/arm64"
     "linux/arm"
     "linux/arm64"
-    "linux/s390x"    
+    "linux/s390x"
 )
 
-upxPath=$(command -v upx)
+upxPath=$(command -v upx || true)
 
 for target in "${targets[@]}"; do
     GOOS=${target%/*}
@@ -27,10 +25,10 @@ for target in "${targets[@]}"; do
     outputDir="bin/${GOOS}_${GOARCH}"
     outputFile="${outputDir}/${PKG}"
     archiveName="${PKG}-${GOOS}-${GOARCH}.tar.gz"
-    mkdir -p $(dirname ${outputFile})
-    GOOS=$GOOS GOARCH=$GOARCH go build -ldflags="-s -w -extldflags '-static'" -o ${outputFile} *.go
-    if [ -n "$upxPath" ]; then
-        $upxPath -9 ${outputFile}
+    mkdir -p "$outputDir"
+    GOOS=$GOOS GOARCH=$GOARCH go build -mod=readonly -tags=nomsgpack -trimpath -ldflags="-s -w" -o "$outputFile" .
+    if [[ -n "$upxPath" && "$GOOS" != darwin ]]; then
+        "$upxPath" -9 "$outputFile"
     fi
     # Archive the binary
     if [ "$GOOS" = "windows" ]; then

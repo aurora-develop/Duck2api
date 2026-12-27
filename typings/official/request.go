@@ -1,23 +1,39 @@
 package official
 
 import (
+	duckgotypes "aurora/typings/duckgo"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
 
 type APIRequest struct {
 	Messages  []ApiMessage `json:"messages"`
-	Stream    bool          `json:"stream"`
-	Model     string        `json:"model"`
-	PluginIDs []string      `json:"plugin_ids"`
+	Stream    bool         `json:"stream"`
+	Model     string       `json:"model"`
+	PluginIDs []string     `json:"plugin_ids"`
 	// Extra fields for Duck.ai features (not standard OpenAI)
 	ReasoningEffort string `json:"reasoning_effort,omitempty"` // "none", "low", "medium", "high"
 	WebSearch       *bool  `json:"web_search,omitempty"`       // enable web search
 }
 
 type ApiMessage struct {
-	Role    string      `json:"role"`
-	Content interface{} `json:"content"`
+	Role    string                    `json:"role"`
+	Content interface{}               `json:"content"`
+	Parts   []duckgotypes.HistoryPart `json:"parts,omitempty"`
+}
+
+func (m ApiMessage) EffectiveContent() any {
+	if m.Role != "assistant" || len(m.Parts) == 0 {
+		return m.Content
+	}
+	var text strings.Builder
+	for _, part := range m.Parts {
+		if part.Type == "text" {
+			text.WriteString(part.Text)
+		}
+	}
+	return text.String()
 }
 
 type ResponseAPIRequest struct {
@@ -30,16 +46,35 @@ type ResponseAPIRequest struct {
 	Tools              interface{} `json:"tools"`
 	ToolChoice         interface{} `json:"tool_choice"`
 	ReasoningEffort    string      `json:"reasoning_effort,omitempty"`
+	Reasoning          struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning,omitempty"`
+	WebSearch *bool `json:"web_search,omitempty"`
 }
 
 func (r ResponseAPIRequest) ToChatCompletionRequest() APIRequest {
 	request := APIRequest{
-		Model:  r.Model,
-		Stream: r.Stream,
+		Model:           r.Model,
+		Stream:          r.Stream,
+		ReasoningEffort: r.ReasoningEffort,
+		WebSearch:       r.WebSearch,
+	}
+	if request.ReasoningEffort == "" {
+		request.ReasoningEffort = r.Reasoning.Effort
+	}
+	if request.WebSearch == nil && r.ToolChoice != "none" {
+		tools, _ := r.Tools.([]any)
+		for _, item := range tools {
+			tool, _ := item.(map[string]any)
+			if tool["type"] == "web_search" || tool["type"] == "web_search_preview" {
+				request.WebSearch = new(true)
+				break
+			}
+		}
 	}
 
 	if strings.TrimSpace(request.Model) == "" {
-		request.Model = "gpt-5-mini"
+		request.Model = duckgotypes.DefaultModel
 	}
 	if strings.TrimSpace(r.Instructions) != "" {
 		request.Messages = append(request.Messages, ApiMessage{
@@ -84,6 +119,13 @@ func responseInputItemToMessages(item interface{}) []ApiMessage {
 			role = "user"
 		}
 		content := responseContentText(itemMap["content"])
+		if parts, ok := itemMap["parts"].([]any); role == "assistant" && ok && len(parts) > 0 {
+			var history []duckgotypes.HistoryPart
+			encoded, err := json.Marshal(parts)
+			if err == nil && json.Unmarshal(encoded, &history) == nil {
+				return []ApiMessage{{Role: role, Content: content, Parts: history}}
+			}
+		}
 		if strings.TrimSpace(content) == "" {
 			return nil
 		}

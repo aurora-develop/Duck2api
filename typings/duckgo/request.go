@@ -1,6 +1,11 @@
 package duckgo
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
+
+const DefaultModel = "gpt-6-luna"
 
 type DurableStream struct {
 	MessageID      string    `json:"messageId"`
@@ -9,7 +14,7 @@ type DurableStream struct {
 }
 
 type Metadata struct {
-	ToolChoice ToolChoice `json:"toolChoice"`
+	ToolChoice ToolChoice `json:"toolChoice,omitzero"`
 }
 
 type PublicKey struct {
@@ -25,28 +30,29 @@ type PublicKey struct {
 type ToolChoice struct {
 	GenerateImage   bool `json:"GenerateImage,omitempty"`
 	WebSearch       bool `json:"WebSearch,omitempty"`
-	NewsSearch      bool `json:"NewsSearch"`
-	VideosSearch    bool `json:"VideosSearch"`
-	LocalSearch     bool `json:"LocalSearch"`
-	WeatherForecast bool `json:"WeatherForecast"`
+	NewsSearch      bool `json:"NewsSearch,omitempty"`
+	VideosSearch    bool `json:"VideosSearch,omitempty"`
+	LocalSearch     bool `json:"LocalSearch,omitempty"`
+	WeatherForecast bool `json:"WeatherForecast,omitempty"`
 }
 
 // ContentPart represents a single part in a multipart message
 type ContentPart struct {
 	Type     string `json:"type"`               // "text", "image", "file"
-	Text     string `json:"text,omitempty"`      // for type=text
-	Image    string `json:"image,omitempty"`     // for type=image (data URL)
-	MimeType string `json:"mimeType,omitempty"`  // for type=image or type=file
-	Filename string `json:"filename,omitempty"`  // for type=file
+	Text     string `json:"text,omitempty"`     // for type=text
+	Image    string `json:"image,omitempty"`    // for type=image (data URL)
+	MimeType string `json:"mimeType,omitempty"` // for type=image or type=file
+	Filename string `json:"filename,omitempty"` // for type=file
 }
 
-// MessageContent can be either a plain string or an array of ContentParts
+// User content is always an array. A single assistant text part is a string.
 type MessageContent struct {
-	Parts []ContentPart
+	Parts   []ContentPart
+	asArray bool
 }
 
-func (m *MessageContent) MarshalJSON() ([]byte, error) {
-	if len(m.Parts) == 1 && m.Parts[0].Type == "text" {
+func (m MessageContent) MarshalJSON() ([]byte, error) {
+	if !m.asArray && len(m.Parts) == 1 && m.Parts[0].Type == "text" {
 		return json.Marshal(m.Parts[0].Text)
 	}
 	return json.Marshal(m.Parts)
@@ -83,53 +89,65 @@ func (m *MessageContent) TextContent() string {
 	return text
 }
 
+type HistoryPart struct {
+	Type          string      `json:"type"`
+	Text          string      `json:"text,omitempty"`
+	State         string      `json:"state,omitempty"`
+	ToolCallID    string      `json:"toolCallId,omitempty"`
+	ToolName      string      `json:"toolName,omitempty"`
+	ToolArguments string      `json:"toolArguments,omitempty"`
+	Result        string      `json:"result,omitempty"`
+	Data          *SearchData `json:"data,omitempty"`
+}
+
 type messages struct {
 	Role    string         `json:"role"`
 	Content MessageContent `json:"content"`
+	Parts   []HistoryPart  `json:"parts,omitempty"`
 }
 
 type ApiRequest struct {
 	Model                      string        `json:"model"`
-	Metadata                   Metadata      `json:"metadata"`
+	Metadata                   *Metadata     `json:"metadata,omitempty"`
 	Messages                   []messages    `json:"messages"`
 	CanUseTools                bool          `json:"canUseTools"`
 	ReasoningEffort            string        `json:"reasoningEffort"`
 	CanUseApproxLocation       *bool         `json:"canUseApproxLocation"`
 	CanDelegateImageGeneration *bool         `json:"canDelegateImageGeneration"`
+	ReplySuggestionsVersion    int           `json:"replySuggestionsVersion"`
+	CanShowGreeting            bool          `json:"canShowGreeting"`
 	DurableStream              DurableStream `json:"durableStream"`
 }
 
 func (a *ApiRequest) AddMessage(role string, content string) {
-	a.Messages = append(a.Messages, messages{
-		Role: role,
-		Content: MessageContent{
-			Parts: []ContentPart{{Type: "text", Text: content}},
-		},
-	})
+	a.AddMessageWithParts(role, []ContentPart{{Type: "text", Text: content}})
 }
 
 // AddMessageWithParts adds a message with complex content (text + images + files)
 func (a *ApiRequest) AddMessageWithParts(role string, parts []ContentPart) {
 	a.Messages = append(a.Messages, messages{
 		Role:    role,
-		Content: MessageContent{Parts: parts},
+		Content: MessageContent{Parts: parts, asArray: role == "user"},
+	})
+}
+
+func (a *ApiRequest) AddAssistantHistory(parts []HistoryPart) {
+	a.Messages = append(a.Messages, messages{
+		Role:    "assistant",
+		Content: MessageContent{Parts: []ContentPart{{Type: "text"}}},
+		Parts:   parts,
 	})
 }
 
 func NewApiRequest(model string) ApiRequest {
+	if strings.TrimSpace(model) == "" {
+		model = DefaultModel
+	}
 	return ApiRequest{
-		Model:                      model,
-		CanUseTools:                true,
-		ReasoningEffort:            "none",
-		CanUseApproxLocation:       nil,
-		CanDelegateImageGeneration: nil,
-		Metadata: Metadata{
-			ToolChoice: ToolChoice{
-				NewsSearch:      false,
-				VideosSearch:    false,
-				LocalSearch:     false,
-				WeatherForecast: false,
-			},
-		},
+		Model:                   model,
+		CanUseTools:             true,
+		ReasoningEffort:         "none",
+		ReplySuggestionsVersion: 1,
+		CanShowGreeting:         true,
 	}
 }

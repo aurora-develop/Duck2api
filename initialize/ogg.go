@@ -48,7 +48,7 @@ func (w *oggWriter) writePage(headerType byte, granulePos uint64, data []byte) {
 	segCount := 0
 	segSizes := []byte{}
 	remaining := len(data)
-	for remaining > 255 {
+	for remaining >= 255 {
 		segSizes = append(segSizes, 255)
 		remaining -= 255
 		segCount++
@@ -60,8 +60,8 @@ func (w *oggWriter) writePage(headerType byte, granulePos uint64, data []byte) {
 	pageSize := 27 + segCount + len(data)
 	page := make([]byte, 27, pageSize)
 	copy(page[0:4], "OggS") // capture pattern
-	page[4] = 0              // version
-	page[5] = headerType     // header type
+	page[4] = 0             // version
+	page[5] = headerType    // header type
 	binary.LittleEndian.PutUint64(page[6:14], granulePos)
 	binary.LittleEndian.PutUint32(page[14:18], w.serial)
 	binary.LittleEndian.PutUint32(page[18:22], w.pageCounter)
@@ -111,12 +111,16 @@ func (w *oggWriter) writeOpusTags() {
 	w.writePage(0x00, 0, data)
 }
 
-func (w *oggWriter) writeOpusFrame(payload []byte) {
+func (w *oggWriter) writeOpusFrame(payload []byte, last bool) {
 	if len(payload) == 0 {
 		return
 	}
 	w.granulePos += 960 // 20ms at 48kHz
-	w.writePage(0x00, w.granulePos, payload)
+	var flags byte
+	if last {
+		flags = 0x04
+	}
+	w.writePage(flags, w.granulePos, payload)
 }
 
 func (w *oggWriter) bytes() []byte {

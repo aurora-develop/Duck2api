@@ -4,8 +4,6 @@ import (
 	"aurora/httpclient"
 	duckgotypes "aurora/typings/duckgo"
 	officialtypes "aurora/typings/official"
-	"aurora/util"
-	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
@@ -16,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +67,9 @@ func postStatus(client httpclient.AuroraHttpClient, proxyUrl string) (*http.Resp
 	}
 	header := createHeader()
 	header.Set("accept", "*/*")
+	header.Set("cache-control", "no-store")
+	header.Set("priority", "u=1, i")
+	delete(header, "origin")
 	header.Set("x-vqd-accept", "1")
 	response, err := client.Request(httpclient.GET, "https://duck.ai/duckchat/v1/status", header, nil, nil)
 	if err != nil {
@@ -136,10 +136,11 @@ func Handle_request_error(c *gin.Context, response *http.Response) bool {
 	return false
 }
 
+const AcceptLanguage = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+
 func createHeader() httpclient.AuroraHeaders {
 	header := make(httpclient.AuroraHeaders)
-	header.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
-	header.Set("content-type", "application/json")
+	header.Set("accept-language", AcceptLanguage)
 	header.Set("origin", "https://duck.ai")
 	header.Set("referer", "https://duck.ai/")
 	header.Set("sec-ch-ua", `"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"`)
@@ -159,6 +160,7 @@ func postConversationOnce(client httpclient.AuroraHttpClient, request duckgotype
 	}
 	header := createHeader()
 	header.Set("accept", "text/event-stream")
+	header.Set("content-type", "application/json")
 	header.Set("priority", "u=1, i")
 	header.Set("x-ddg-journey-id", RandomHex(16))
 	header.Set("x-fe-signals", CreateFESignals())
@@ -286,32 +288,7 @@ func ReadResponseError(response *http.Response) error {
 }
 
 func ReadResponseText(response *http.Response) string {
-	reader := bufio.NewReader(response.Body)
-	var previousText strings.Builder
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return ""
-		}
-		if len(line) < 6 {
-			continue
-		}
-		line = line[6:]
-		if strings.HasPrefix(line, "[DONE]") {
-			continue
-		}
-
-		var originalResponse duckgotypes.ApiResponse
-		err = json.Unmarshal([]byte(line), &originalResponse)
-		if err != nil || originalResponse.Action != "success" {
-			continue
-		}
-		previousText.WriteString(originalResponse.Message)
-	}
-	return previousText.String()
+	return ReadStream(response.Body, time.Now(), nil).Text
 }
 
 // HandlerStats carries pre-computed input stats and timing start into the stream handler.
@@ -322,102 +299,48 @@ type HandlerStats struct {
 	Effort       string
 }
 
-// StreamResult is what Handler returns: the full text plus output-side telemetry.
-type StreamResult struct {
-	Text         string
-	OutputTokens int
-	TTFTMs       int64
-	TotalMs      int64
+func (result StreamResult) ChatCompletion(model string, stats HandlerStats) officialtypes.ChatCompletion {
+	completion := officialtypes.NewChatCompletionFull(result.Text, model, int64(stats.PromptTokens), int64(result.OutputTokens),
+		int64(stats.CachedTokens), result.TTFTMs, result.TotalMs, stats.Effort)
+	message := &completion.Choices[0].Message
+	message.ReasoningContent = result.Summary
+	message.Annotations = result.Annotations
+	message.Sources = result.Sources
+	message.Parts = result.Parts
+	completion.Choices[0].FinishReason = "stop"
+	return completion
 }
 
 func Handler(c *gin.Context, response *http.Response, oldRequest duckgotypes.ApiRequest, stream bool, stats HandlerStats) StreamResult {
-	reader := bufio.NewReader(response.Body)
+	var emit func(officialtypes.Delta) error
 	if stream {
-		// Response content type is text/event-stream
 		c.Header("Content-Type", "text/event-stream")
-	} else {
-		// Response content type is application/json
-		c.Header("Content-Type", "application/json")
+		emit = func(delta officialtypes.Delta) error {
+			chunk := officialtypes.NewChatCompletionChunkWithModel("", oldRequest.Model)
+			chunk.Choices[0].Delta = delta
+			_, err := c.Writer.WriteString("data: " + chunk.String() + "\n\n")
+			c.Writer.Flush()
+			return err
+		}
 	}
-
-	var previousText strings.Builder
-	var firstTokenSet bool
-	var ttftMs int64
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return StreamResult{}
-		}
-		if len(line) < 6 {
-			continue
-		}
-		line = line[6:]
-		if !strings.HasPrefix(line, "[DONE]") {
-			var originalResponse duckgotypes.ApiResponse
-			err = json.Unmarshal([]byte(line), &originalResponse)
-			if err != nil {
-				continue
-			}
-			if originalResponse.Action != "success" {
-				c.JSON(500, gin.H{"error": "Error"})
-				return StreamResult{}
-			}
-			responseString := ""
-			if originalResponse.Message != "" {
-				previousText.WriteString(originalResponse.Message)
-				if !firstTokenSet {
-					firstTokenSet = true
-					ttftMs = time.Since(stats.Start).Milliseconds()
-				}
-				translatedResponse := officialtypes.NewChatCompletionChunkWithModel(originalResponse.Message, originalResponse.Model)
-				responseString = "data: " + translatedResponse.String() + "\n\n"
-			}
-
-			if responseString == "" {
-				continue
-			}
-
-			if stream {
-				_, err = c.Writer.WriteString(responseString)
-				if err != nil {
-					return StreamResult{}
-				}
-				c.Writer.Flush()
-			}
+	result := ReadStream(response.Body, stats.Start, emit)
+	if result.Err != nil {
+		if !c.Writer.Written() {
+			c.Header("Content-Type", "application/json")
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Duck.ai stream failed"})
 		} else {
-			if stream {
-				final_line := officialtypes.StopChunkWithModel("stop", oldRequest.Model)
-				c.Writer.WriteString("data: " + final_line.String() + "\n\n")
-			}
+			c.Writer.WriteString("data: {\"error\":{\"message\":\"Duck.ai stream failed\"}}\n\n")
 		}
+		return result
 	}
-
-	fullText := previousText.String()
-	outputTokens := util.CountToken(fullText)
-	totalMs := time.Since(stats.Start).Milliseconds()
-
-	// Emit the final usage + timing chunk after [DONE] in stream mode (OpenAI include_usage compatible).
 	if stream {
-		usageChunk := officialtypes.UsageChunk(
-			oldRequest.Model,
-			stats.PromptTokens,
-			outputTokens,
-			stats.CachedTokens,
-			ttftMs,
-			totalMs,
-			stats.Effort,
-		)
-		c.Writer.WriteString("data: " + usageChunk.String() + "\n\n")
+		stop := officialtypes.StopChunkWithModel("stop", oldRequest.Model)
+		stop.Choices[0].Delta = officialtypes.Delta{Annotations: result.Annotations, Sources: result.Sources, Parts: result.Parts}
+		c.Writer.WriteString("data: " + stop.String() + "\n\n")
+		usage := officialtypes.UsageChunk(oldRequest.Model, stats.PromptTokens, result.OutputTokens, stats.CachedTokens,
+			result.TTFTMs, result.TotalMs, stats.Effort)
+		c.Writer.WriteString("data: " + usage.String() + "\n\n")
 		c.Writer.Flush()
 	}
-
-	return StreamResult{
-		Text:         fullText,
-		OutputTokens: outputTokens,
-		TTFTMs:       ttftMs,
-		TotalMs:      totalMs,
-	}
+	return result
 }

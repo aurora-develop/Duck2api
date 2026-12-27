@@ -405,16 +405,7 @@ func (h *Handler) chatWithFiles(c *gin.Context) {
 		return
 	}
 	if !req.Stream {
-		c.JSON(200, officialtypes.NewChatCompletionFull(
-			result.Text,
-			translated_request.Model,
-			int64(inputTokens),
-			int64(result.OutputTokens),
-			int64(cachedTokens),
-			result.TTFTMs,
-			result.TotalMs,
-			effort,
-		))
+		c.JSON(200, result.ChatCompletion(translated_request.Model, stats))
 	} else {
 		c.String(200, "data: [DONE]\n\n")
 	}

@@ -3,14 +3,13 @@ package initialize
 import (
 	"aurora/internal/duckgo"
 	anthropic "aurora/typings/anthropic"
+	officialtypes "aurora/typings/official"
 	"aurora/util"
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,6 +18,7 @@ import (
 // anthropicStreamResult holds the output-side telemetry for an Anthropic request.
 type anthropicStreamResult struct {
 	text         string
+	summary      string
 	outputTokens int
 	ttftMs       int64
 	totalMs      int64
@@ -62,6 +62,7 @@ func (h *Handler) messagesHandler(c *gin.Context) {
 		cacheCreation, cacheRead = util.RecordCache(promptHash, inputTokens)
 	}
 
+	start := time.Now()
 	translated, response, err := h.startDuckDuckGoRequest(apiReq)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
@@ -82,7 +83,6 @@ func (h *Handler) messagesHandler(c *gin.Context) {
 	// Cache breakdown is known before streaming; set before first flush.
 	setCacheHeaders(c, promptHash, cacheCreation, cacheRead)
 
-	start := time.Now()
 	result := handleAnthropicStream(c, response.Body, req.Model, req.Stream, start, inputTokens, cacheCreation, cacheRead, effort)
 
 	// Timing headers (only delivered for non-stream; for stream the same values
@@ -101,10 +101,7 @@ func (h *Handler) messagesHandler(c *gin.Context) {
 
 // handleAnthropicStream reads DuckDuckGo's text SSE and emits Anthropic SSE events.
 // For non-stream it accumulates the text and returns the result.
-func handleAnthropicStream(c *gin.Context, body io.ReadCloser, model string, stream bool, start time.Time, inputTokens, cacheCreation, cacheRead int, effort string) anthropicStreamResult {
-	defer body.Close()
-
-	reader := bufio.NewReader(body)
+func handleAnthropicStream(c *gin.Context, body io.Reader, model string, stream bool, start time.Time, inputTokens, cacheCreation, cacheRead int, effort string) anthropicStreamResult {
 	if stream {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -112,10 +109,6 @@ func handleAnthropicStream(c *gin.Context, body io.ReadCloser, model string, str
 	}
 
 	msgID := "msg_" + util.RandomHexadecimalString()
-
-	var sb strings.Builder
-	var firstTokenSet bool
-	var ttftMs int64
 
 	if stream {
 		writeEvent(c, "message_start", anthropic.MessageStartEvent{
@@ -133,75 +126,51 @@ func handleAnthropicStream(c *gin.Context, body io.ReadCloser, model string, str
 				},
 			},
 		})
-		writeEvent(c, "content_block_start", anthropic.ContentBlockStartEvent{
-			Type:         "content_block_start",
-			Index:        0,
-			ContentBlock: anthropic.ContentBlock{Type: "text", Text: ""},
-		})
 	}
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return anthropicStreamResult{}
-		}
-		if len(line) < 6 {
-			continue
-		}
-		line = line[6:] // strip "data: "
-		if strings.HasPrefix(line, "[DONE]") {
-			continue
-		}
-
-		var delta struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal([]byte(line), &delta); err != nil {
-			continue
-		}
-		if delta.Message == "" {
-			continue
-		}
-
-		sb.WriteString(delta.Message)
-		if !firstTokenSet {
-			firstTokenSet = true
-			ttftMs = time.Since(start).Milliseconds()
-		}
-
-		if stream {
-			writeEvent(c, "content_block_delta", anthropic.ContentBlockDeltaEvent{
-				Type:  "content_block_delta",
-				Index: 0,
-				Delta: anthropic.ContentDelta{Type: "text_delta", Text: delta.Message},
-			})
-		}
-	}
-
-	fullText := sb.String()
-	outputTokens := util.CountToken(fullText)
-	totalMs := time.Since(start).Milliseconds()
-
+	index := -1
+	block := ""
+	var emit func(officialtypes.Delta) error
 	if stream {
-		writeEvent(c, "content_block_stop", anthropic.ContentBlockStopEvent{Type: "content_block_stop", Index: 0})
+		emit = func(delta officialtypes.Delta) error {
+			kind := "text"
+			value := anthropic.ContentDelta{Type: "text_delta", Text: delta.Content}
+			if delta.ReasoningContent != "" {
+				kind = "thinking"
+				value = anthropic.ContentDelta{Type: "thinking_delta", Thinking: delta.ReasoningContent}
+			}
+			if block != kind {
+				if index >= 0 {
+					writeEvent(c, "content_block_stop", anthropic.ContentBlockStopEvent{Type: "content_block_stop", Index: index})
+				}
+				index++
+				block = kind
+				writeEvent(c, "content_block_start", anthropic.ContentBlockStartEvent{Type: "content_block_start", Index: index, ContentBlock: anthropic.ContentBlock{Type: kind}})
+			}
+			writeEvent(c, "content_block_delta", anthropic.ContentBlockDeltaEvent{Type: "content_block_delta", Index: index, Delta: value})
+			return nil
+		}
+	}
+	result := duckgo.ReadStream(body, start, emit)
+	if result.Err != nil {
+		failure := gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": "Duck.ai stream failed"}}
+		if stream {
+			writeEvent(c, "error", failure)
+		} else {
+			c.JSON(http.StatusBadGateway, failure)
+		}
+		return anthropicStreamResult{}
+	}
+	if stream {
+		if index >= 0 {
+			writeEvent(c, "content_block_stop", anthropic.ContentBlockStopEvent{Type: "content_block_stop", Index: index})
+		}
 		writeEvent(c, "message_delta", anthropic.MessageDeltaEvent{
-			Type:  "message_delta",
-			Delta: anthropic.MessageDelta{StopReason: "end_turn"},
-			Usage: anthropic.AnthropicUsage{OutputTokens: outputTokens},
+			Type: "message_delta", Delta: anthropic.MessageDelta{StopReason: "end_turn"},
+			Usage: anthropic.AnthropicUsage{OutputTokens: result.OutputTokens},
 		})
 		writeEvent(c, "message_stop", anthropic.MessageStopEvent{Type: "message_stop"})
-		c.Writer.Flush()
 	}
-
-	return anthropicStreamResult{
-		text:         fullText,
-		outputTokens: outputTokens,
-		ttftMs:       ttftMs,
-		totalMs:      totalMs,
-	}
+	return anthropicStreamResult{text: result.Text, summary: result.Summary, outputTokens: result.OutputTokens, ttftMs: result.TTFTMs, totalMs: result.TotalMs}
 }
 
 // writeEvent serializes an Anthropic SSE event and writes it to the client.
@@ -223,12 +192,16 @@ func buildAnthropicResponse(model string, r anthropicStreamResult, inputTokens, 
 		CacheCreationInputTokens: cacheCreation,
 		CacheReadInputTokens:     cacheRead,
 	}
+	blocks := []anthropic.ContentBlock{{Type: "text", Text: r.text}}
+	if r.summary != "" {
+		blocks = append([]anthropic.ContentBlock{{Type: "thinking", Thinking: r.summary}}, blocks...)
+	}
 	return anthropic.MessagesResponse{
 		ID:         "msg_" + util.RandomHexadecimalString(),
 		Type:       "message",
 		Role:       "assistant",
 		Model:      model,
-		Content:    []anthropic.ContentBlock{{Type: "text", Text: r.text}},
+		Content:    blocks,
 		StopReason: "end_turn",
 		Usage:      usage,
 	}

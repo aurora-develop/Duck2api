@@ -9,13 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/joho/godotenv"
+	"github.com/subosito/gotenv"
 )
 
 var BaseURL string
 
 func init() {
-	_ = godotenv.Load(".env")
+	_ = gotenv.Load(".env")
 	BaseURL = os.Getenv("BASE_URL")
 	if BaseURL == "" {
 		BaseURL = "https://chat.openai.com/backend-anon"

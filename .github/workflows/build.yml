@@ -2,11 +2,16 @@ name: Build and Release
 
 on:
   push:
+    branches: [main]
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/build.yml
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,6 +28,8 @@ jobs:
             goarch: amd64
           - goos: darwin
             goarch: amd64
+          - goos: darwin
+            goarch: arm64
           - goos: freebsd
             goarch: amd64
     steps:
@@ -30,12 +37,26 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Tags can restore the default branch cache, but not another tag's cache.
+      - name: Restore Go dependencies and target build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.goos }}-${{ matrix.goarch }}-
 
       - name: Build binary
+        if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
@@ -50,17 +71,45 @@ jobs:
           if [ "${GOOS}" = "windows" ]; then
             output="duck2api.exe"
           fi
-          go build -trimpath -ldflags="-s -w" -o "${artifact}/${output}" .
-          tar -czf "${artifact}.tar.gz" "${artifact}"
+          go build -mod=readonly -tags=nomsgpack -trimpath -ldflags="-s -w" -o "${artifact}/${output}" .
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tar -cf - "${artifact}" | gzip -1 > "${artifact}.tar.gz"
+          fi
+
+      - name: Save Go cache on main
+        if: github.ref_type == 'branch' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Upload artifact
+        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: duck2api-${{ github.ref_name }}-${{ matrix.goos }}-${{ matrix.goarch }}
           path: duck2api-*-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
           if-no-files-found: error
 
+  docker:
+    if: github.ref_type == 'tag'
+    needs: build
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build_docker.yml
+    with:
+      use_artifacts: true
+    secrets:
+      GHCR_PAT: ${{ secrets.GHCR_PAT }}
+
   release:
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -68,6 +117,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: duck2api-*
           merge-multiple: true
 
       - name: Create release
