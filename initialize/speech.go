@@ -249,7 +249,7 @@ func (h *Handler) getICEServers(client httpclient.AuroraHttpClient, proxyUrl str
 
 	header := liveHeaders(httpclient.GET)
 	header.Set("referer", "https://duck.ai/")
-	header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36")
+	header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
 	header.Set("x-vqd-hash-1", token)
 	header.Set("x-ddg-journey-id", duckgo.RandomHex(16))
 	header.Set("x-fe-signals", duckgo.CreateFESignals())
@@ -295,7 +295,7 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 
 		header := liveHeaders(httpclient.POST)
 		header.Set("referer", "https://duck.ai/")
-		header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36")
+		header.Set("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
 		header.Set("x-vqd-hash-1", token)
 		header.Set("x-ddg-journey-id", duckgo.RandomHex(16))
 		header.Set("x-fe-signals", duckgo.CreateFESignals())

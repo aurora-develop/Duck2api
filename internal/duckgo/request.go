@@ -23,7 +23,7 @@ import (
 var (
 	Token     *XqdgToken
 	FEVersion *XqdgToken
-	UA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+	UA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 
 type XqdgToken struct {
@@ -71,6 +71,7 @@ func postStatus(client httpclient.AuroraHttpClient, proxyUrl string) (*http.Resp
 	header.Set("priority", "u=1, i")
 	delete(header, "origin")
 	header.Set("x-vqd-accept", "1")
+	header.Set("x-ddg-journey-id", RandomHex(16))
 	response, err := client.Request(httpclient.GET, "https://duck.ai/duckchat/v1/status", header, nil, nil)
 	if err != nil {
 		return nil, err
@@ -143,7 +144,7 @@ func createHeader() httpclient.AuroraHeaders {
 	header.Set("accept-language", AcceptLanguage)
 	header.Set("origin", "https://duck.ai")
 	header.Set("referer", "https://duck.ai/")
-	header.Set("sec-ch-ua", `"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"`)
+	header.Set("sec-ch-ua", `"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`)
 	header.Set("sec-ch-ua-mobile", "?0")
 	header.Set("sec-ch-ua-platform", `"Windows"`)
 	header.Set("sec-fetch-dest", "empty")
@@ -212,22 +213,23 @@ func InitFEVersion(client httpclient.AuroraHttpClient, proxyUrl string) (string,
 
 func CreateFESignals() string {
 	now := time.Now().UnixMilli()
-	// Reproduce the event log the duck.ai frontend records between page load
-	// request): onboarding_impression -> action -> onboarding_finish -> startNewChat_free.
-	// 模拟真实用户行为: 页面加载 -> 用户思考输入 -> 完成输入 -> 点击发送
-	// 时间间隔调整为更接近真实用户的行为模式
-	impression := 50 + randInt63n(100)              // 50-150ms (页面加载完成)
-	action := impression + 5000 + randInt63n(25000) // 5-30秒 (用户阅读并思考)
-	finish := action + 1000 + randInt63n(9000)      // 1-10秒 (输入问题)
-	startChat := finish + 10 + randInt63n(90)       // 10-100ms (点击发送按钮)
-	end := startChat + randInt63n(10)
+	// 复现 duck.ai 前端在新会话里记录的 x-fe-signals 事件缓冲:
+	// startNewChat_free -> action(trusted) -> initSwitchModel
+	// 事件 delta 相对 start, end 是整个缓冲区的存活时长。
+	// 对应 HAR 中第一条 chat 请求:
+	// {"start":...,"events":[{"name":"startNewChat_free","delta":81},
+	//  {"name":"action","delta":1933,"trusted":true},
+	//  {"name":"initSwitchModel","delta":2031}],"end":6234}
+	startChat := 40 + randInt63n(220)                // 40-260ms 点击新会话
+	action := startChat + 800 + randInt63n(2600)     // 0.8-3.4s 后输入动作
+	initSwitchModel := action + 40 + randInt63n(900) // 40-940ms 后模型初始化
+	end := initSwitchModel + 600 + randInt63n(4200)  // 缓冲结束
 	payload := map[string]interface{}{
 		"start": now - end,
 		"events": []map[string]interface{}{
-			{"name": "onboarding_impression", "delta": impression},
-			{"name": "action", "delta": action, "trusted": true},
-			{"name": "onboarding_finish", "delta": finish},
 			{"name": "startNewChat_free", "delta": startChat},
+			{"name": "action", "delta": action, "trusted": true},
+			{"name": "initSwitchModel", "delta": initSwitchModel},
 		},
 		"end": end,
 	}

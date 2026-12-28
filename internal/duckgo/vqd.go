@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	defaultVQDUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
-	defaultVQDStack     = "Error\nat l (https://duck.ai/dist/duckai-dist/entry.duckai.c0a8c794abcbc8ee2d3c.js:2:1446307)\nat async https://duck.ai/dist/duckai-dist/entry.duckai.c0a8c794abcbc8ee2d3c.js:2:1294181"
+	defaultVQDUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+	defaultVQDStack     = "Error\nat c (https://duck.ai/dist/duckai-dist/entry.duckai.286566d98ee7d587cc8d.js:2:2295287)\nat async https://duck.ai/dist/duckai-dist/entry.duckai.286566d98ee7d587cc8d.js:2:1897099"
 	defaultVQDOrigin    = "https://duck.ai"
 )
 
@@ -209,17 +209,18 @@ const vqdResultMutationScript = `
   meta.stack = __goStack;
   meta.duration = __vqdDurationMs;
 
-  // 构造最终对象: 保留挑战返回的除 client_hashes/meta 外的其他字段
+  // 按挑战返回的原始字段顺序重组, 与浏览器展开运算符的行为一致:
+  // server_hashes -> client_hashes -> signals -> meta
   var result = {};
   for (var k in __vqd_result) {
     if (Object.prototype.hasOwnProperty.call(__vqd_result, k)) {
-      if (k !== "client_hashes" && k !== "meta") {
-        result[k] = __vqd_result[k];
-      }
+      if (k === "client_hashes") result[k] = hashed;
+      else if (k === "meta") result[k] = meta;
+      else result[k] = __vqd_result[k];
     }
   }
-  result.client_hashes = hashed;
-  result.meta = meta;
+  if (!Object.prototype.hasOwnProperty.call(result, "client_hashes")) result.client_hashes = hashed;
+  if (!Object.prototype.hasOwnProperty.call(result, "meta")) result.meta = meta;
 
   return JSON.stringify(result);
 })();
@@ -296,7 +297,6 @@ const vqdBrowserPrelude = `
     this.parentNode = null;
     this.ownerDocument = null;
     this.attributes = {};
-    this.innerHTML = "";
     this.textContent = "";
     this.srcdoc = "";
     this.src = "";
@@ -327,7 +327,7 @@ const vqdBrowserPrelude = `
   };
   // 内部函数: 匹配属性选择器 meta[http-equiv="..."]
   function matchesAttributeSelector__(el, selector) {
-    var re = /^([a-z0-9_-]+)\[([a-z0-9_-]+)=(["']?)([^"'\]]+)\3\]$/i;
+    var re = /^([a-z0-9_-]+)\[([a-z0-9_-]+)\s*=\s*(["']?)([^"'\]]+)\3\]$/i;
     var m = selector.match(re);
     if (!m) return false;
     var tag = m[1].toLowerCase(), attr = m[2], val = m[4];
@@ -345,11 +345,84 @@ const vqdBrowserPrelude = `
     }
   }
 
+  // 内部函数: 收集所有后代元素 (querySelectorAll('*'))
+  function collectAllDescendants__(el, results) {
+    if (el.children && el.children.length > 0) {
+      for (var i = 0; i < el.children.length; i++) {
+        results.push(el.children[i]);
+        collectAllDescendants__(el.children[i], results);
+      }
+    }
+  }
+
+  // 内部函数: 把已解析的子元素序列化回 innerHTML 字符串
+  function serializeChildren__(el) {
+    var out = "";
+    if (el.children && el.children.length > 0) {
+      for (var i = 0; i < el.children.length; i++) {
+        var child = el.children[i];
+        var tag = child.tagName ? child.tagName.toLowerCase() : "div";
+        out += "<" + tag + ">" + serializeChildren__(child) + "</" + tag + ">";
+      }
+    }
+    return out;
+  }
+
+  // 内部函数: 解析 HTML 片段并挂到 container.children 上 (模拟浏览器解析结果)
+  function parseHTMLFragment__(container, html) {
+    var voidTags = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
+    container.children = [];
+    var stack = [{ node: container, children: container.children }];
+    var tagRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
+    var m;
+    while ((m = tagRe.exec(html))) {
+      var raw = m[0];
+      if (raw.indexOf("<!--") === 0) continue;
+      var tag = m[1].toLowerCase();
+      var isClose = raw.charAt(1) === "/";
+      if (isClose) {
+        for (var i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].node && stack[i].node.tagName &&
+              stack[i].node.tagName.toLowerCase() === tag) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      var doc = container.ownerDocument;
+      var el = doc && doc.createElement ? doc.createElement(tag) : new Element__(tag);
+      el.ownerDocument = doc || null;
+      var cur = stack[stack.length - 1];
+      el.parentNode = cur.node;
+      cur.children.push(el);
+      var selfClosing = raw.charAt(raw.length - 2) === "/";
+      if (!voidTags[tag] && !selfClosing) {
+        stack.push({ node: el, children: el.children });
+      }
+    }
+  }
+
+  if (typeof Object.defineProperty === "function") {
+    Object.defineProperty(Element__.prototype, "innerHTML", {
+      configurable: true,
+      get: function () { return serializeChildren__(this); },
+      set: function (value) { parseHTMLFragment__(this, String(value == null ? "" : value)); },
+    });
+  }
+
   Element__.prototype.querySelectorAll = function (selector) {
-    selector = String(selector || "").toLowerCase();
+    var rawSelector = String(selector || "");
+    var selector = rawSelector.toLowerCase();
     // 特殊: #jsa
     if (selector === "#jsa" && this.ownerDocument && this.ownerDocument.__jsa__) {
       return new NodeList__([this.ownerDocument.__jsa__]);
+    }
+    // 特殊: 通配符 *, 返回全部后代元素
+    if (rawSelector === "*") {
+      var all = [];
+      collectAllDescendants__(this, all);
+      return new NodeList__(all);
     }
     // 特殊: meta[http-equiv="Content-Security-Policy"]
     if (selector.indexOf("meta[") === 0) {
@@ -357,7 +430,7 @@ const vqdBrowserPrelude = `
       if (this.children && this.children.length > 0) {
         for (var i = 0; i < this.children.length; i++) {
           collectMatching__(this.children[i], function(el) {
-            return matchesAttributeSelector__(el, selector);
+            return matchesAttributeSelector__(el, rawSelector);
           }, results);
         }
       }
