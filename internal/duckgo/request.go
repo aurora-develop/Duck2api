@@ -18,47 +18,65 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 var (
-	Token     *XqdgToken
-	FEVersion *XqdgToken
+	Token     = &XqdgToken{}
+	FEVersion = &XqdgToken{}
 	UA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 
 type XqdgToken struct {
-	Token    string     `json:"token"`
-	M        sync.Mutex `json:"-"`
-	ExpireAt time.Time  `json:"expire"`
+	Token     string     `json:"token"`
+	Challenge string     `json:"-"` // 上一个上游响应头下发的原始挑战 (尚未计算)
+	M         sync.Mutex `json:"-"`
+	ExpireAt  time.Time  `json:"expire"`
 }
 
+// InitXVQD 为一次上游请求领取一个独占的 X-Vqd-Hash-1。
+//
+// duck.ai 前端会把每个响应头 x-vqd-hash-1 里的挑战算成下一次请求要用的 token,
+// 同一个 token 不会被并发复用。这里遵循同样的生命周期:
+//  1. 优先取上一个响应留下的 Challenge, 计算成 token 后交给当前调用方;
+//  2. 没有可用 Challenge 时请求 /status 领取新挑战。
+//
+// 无论走哪条路径, 返回的 token 都只属于本次调用, 不会与其他并发请求共享。
 func InitXVQD(client httpclient.AuroraHttpClient, proxyUrl string) (string, error) {
-	if Token == nil {
-		Token = &XqdgToken{
-			Token: "",
-			M:     sync.Mutex{},
-		}
-	}
 	Token.M.Lock()
-	defer Token.M.Unlock()
-	if Token.Token == "" {
-		status, err := postStatus(client, proxyUrl)
-		if err != nil {
-			return "", err
+	challenge := Token.Challenge
+	Token.Challenge = ""
+	Token.M.Unlock()
+
+	if challenge != "" {
+		if token, err := GenerateVQDHash(challenge); err == nil {
+			return token, nil
 		}
-		defer status.Body.Close()
-		vqdHash := status.Header.Get("x-vqd-hash-1")
-		if vqdHash == "" {
-			return "", errors.New("no x-vqd-hash-1 token")
-		}
-		token, err := GenerateVQDHash(vqdHash)
-		if err != nil {
-			return "", err
-		}
-		Token.Token = token
 	}
 
-	return Token.Token, nil
+	status, err := postStatus(client, proxyUrl)
+	if err != nil {
+		return "", err
+	}
+	defer status.Body.Close()
+	vqdHash := status.Header.Get("x-vqd-hash-1")
+	if vqdHash == "" {
+		return "", errors.New("no x-vqd-hash-1 token")
+	}
+	return GenerateVQDHash(vqdHash)
+}
+
+// StoreVQDChallenge 保存上游响应头里下发的下一轮 x-vqd-hash-1 挑战,
+// 供下一次 InitXVQD 使用。已有待用挑战时保留先到的那个。
+func StoreVQDChallenge(challenge string) {
+	if challenge == "" {
+		return
+	}
+	Token.M.Lock()
+	if Token.Challenge == "" {
+		Token.Challenge = challenge
+	}
+	Token.M.Unlock()
 }
 
 func postStatus(client httpclient.AuroraHttpClient, proxyUrl string) (*http.Response, error) {
@@ -94,12 +112,20 @@ func POSTconversation(client httpclient.AuroraHttpClient, request duckgotypes.Ap
 			return nil, err
 		}
 
+		StoreVQDChallenge(response.Header.Get("x-vqd-hash-1"))
+
 		if response.StatusCode != http.StatusTeapot && response.StatusCode != http.StatusTooManyRequests {
 			return response, nil
 		}
 
 		response.Body.Close()
 		ResetXVQD()
+		// 首次重试优先使用 418/429 响应头里的新挑战; 连续失败时强制回 /status 换新,
+		// 避免服务端把刚被拒绝的挑战原样回传导致空转。
+		if i == 0 {
+			StoreVQDChallenge(response.Header.Get("x-vqd-hash-1"))
+		}
+		time.Sleep(time.Duration(i+1) * 120 * time.Millisecond)
 		token, err = InitXVQD(client, proxyUrl)
 		if err != nil {
 			return nil, err
@@ -165,6 +191,10 @@ func postConversationOnce(client httpclient.AuroraHttpClient, request duckgotype
 	header.Set("priority", "u=1, i")
 	header.Set("x-ddg-journey-id", RandomHex(16))
 	header.Set("x-fe-signals", CreateFESignals())
+	header.Set("x-duckai-consent-purposes", "user-location,image-generation,web-search,url-fetch")
+	header.Set("x-duckai-continuation", "resubmit-context")
+	header.Set("x-duckai-response-id", uuid.NewString())
+	header.Set("x-duckai-tool-approval", "web-search")
 	if feVersion, err := InitFEVersion(client, ""); err == nil && feVersion != "" {
 		header.Set("x-fe-version", feVersion)
 	}
@@ -265,12 +295,10 @@ func RandomHex(byteLength int) string {
 }
 
 func ResetXVQD() {
-	if Token == nil {
-		return
-	}
 	Token.M.Lock()
 	defer Token.M.Unlock()
 	Token.Token = ""
+	Token.Challenge = ""
 }
 
 func ReadResponseError(response *http.Response) error {
