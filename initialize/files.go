@@ -274,7 +274,7 @@ func (h *Handler) callDictation(audioBytes []byte, contentType string) (string, 
 		if err != nil {
 			return "", fmt.Errorf("dictation request failed: %w", err)
 		}
-		duckgo.StoreVQDChallenge(resp.Header.Get("x-vqd-hash-1"))
+		duckgo.StoreVQDChallenge(proxyUrl, resp.Header.Get("x-vqd-hash-1"))
 
 		log.Printf("[DEBUG] Dictation response: %d", resp.StatusCode)
 		if resp.StatusCode == 418 || resp.StatusCode == 429 {
@@ -282,7 +282,7 @@ func (h *Handler) callDictation(audioBytes []byte, contentType string) (string, 
 			resp.Body.Close()
 			log.Printf("[DEBUG] Dictation retry body: %s", string(body))
 			duckgo.ResetXVQD()
-			duckgo.StoreVQDChallenge(resp.Header.Get("x-vqd-hash-1"))
+			duckgo.StoreVQDChallenge(proxyUrl, resp.Header.Get("x-vqd-hash-1"))
 			continue
 		}
 

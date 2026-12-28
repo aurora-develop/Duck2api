@@ -28,11 +28,18 @@ var (
 )
 
 type XqdgToken struct {
-	Token     string     `json:"token"`
-	Challenge string     `json:"-"` // 上一个上游响应头下发的原始挑战 (尚未计算)
-	M         sync.Mutex `json:"-"`
-	ExpireAt  time.Time  `json:"expire"`
+	Token      string                     `json:"token"`
+	Challenges map[string]storedChallenge `json:"-"` // 按出口代理保存的下一轮挑战
+	M          sync.Mutex                 `json:"-"`
+	ExpireAt   time.Time                  `json:"expire"`
 }
+
+type storedChallenge struct {
+	raw string
+	at  time.Time
+}
+
+const vqdChallengeTTL = 2 * time.Minute
 
 // InitXVQD 为一次上游请求领取一个独占的 X-Vqd-Hash-1。
 //
@@ -41,11 +48,21 @@ type XqdgToken struct {
 //  1. 优先取上一个响应留下的 Challenge, 计算成 token 后交给当前调用方;
 //  2. 没有可用 Challenge 时请求 /status 领取新挑战。
 //
+// 挑战按 proxyUrl 分桶保存: 代理池会为不同请求轮换出口 IP, 而挑战与出口 IP 绑定,
+// 跨代理复用会被上游以 418 拒绝。
+//
 // 无论走哪条路径, 返回的 token 都只属于本次调用, 不会与其他并发请求共享。
 func InitXVQD(client httpclient.AuroraHttpClient, proxyUrl string) (string, error) {
 	Token.M.Lock()
-	challenge := Token.Challenge
-	Token.Challenge = ""
+	var challenge string
+	if Token.Challenges != nil {
+		if stored, ok := Token.Challenges[proxyUrl]; ok {
+			delete(Token.Challenges, proxyUrl)
+			if time.Since(stored.at) <= vqdChallengeTTL {
+				challenge = stored.raw
+			}
+		}
+	}
 	Token.M.Unlock()
 
 	if challenge != "" {
@@ -67,16 +84,22 @@ func InitXVQD(client httpclient.AuroraHttpClient, proxyUrl string) (string, erro
 }
 
 // StoreVQDChallenge 保存上游响应头里下发的下一轮 x-vqd-hash-1 挑战,
-// 供下一次 InitXVQD 使用。已有待用挑战时保留先到的那个。
-func StoreVQDChallenge(challenge string) {
+// 供同一出口代理上的下一次 InitXVQD 使用。已有待用挑战时保留先到的那个。
+func StoreVQDChallenge(proxyUrl string, challenge string) {
 	if challenge == "" {
 		return
 	}
 	Token.M.Lock()
-	if Token.Challenge == "" {
-		Token.Challenge = challenge
+	defer Token.M.Unlock()
+	if Token.Challenges == nil {
+		Token.Challenges = make(map[string]storedChallenge)
 	}
-	Token.M.Unlock()
+	if len(Token.Challenges) >= 64 {
+		Token.Challenges = make(map[string]storedChallenge)
+	}
+	if _, exists := Token.Challenges[proxyUrl]; !exists {
+		Token.Challenges[proxyUrl] = storedChallenge{raw: challenge, at: time.Now()}
+	}
 }
 
 func postStatus(client httpclient.AuroraHttpClient, proxyUrl string) (*http.Response, error) {
@@ -112,7 +135,7 @@ func POSTconversation(client httpclient.AuroraHttpClient, request duckgotypes.Ap
 			return nil, err
 		}
 
-		StoreVQDChallenge(response.Header.Get("x-vqd-hash-1"))
+		StoreVQDChallenge(proxyUrl, response.Header.Get("x-vqd-hash-1"))
 
 		if response.StatusCode != http.StatusTeapot && response.StatusCode != http.StatusTooManyRequests {
 			return response, nil
@@ -123,7 +146,7 @@ func POSTconversation(client httpclient.AuroraHttpClient, request duckgotypes.Ap
 		// 首次重试优先使用 418/429 响应头里的新挑战; 连续失败时强制回 /status 换新,
 		// 避免服务端把刚被拒绝的挑战原样回传导致空转。
 		if i == 0 {
-			StoreVQDChallenge(response.Header.Get("x-vqd-hash-1"))
+			StoreVQDChallenge(proxyUrl, response.Header.Get("x-vqd-hash-1"))
 		}
 		time.Sleep(time.Duration(i+1) * 120 * time.Millisecond)
 		token, err = InitXVQD(client, proxyUrl)
@@ -298,7 +321,7 @@ func ResetXVQD() {
 	Token.M.Lock()
 	defer Token.M.Unlock()
 	Token.Token = ""
-	Token.Challenge = ""
+	Token.Challenges = nil
 }
 
 func ReadResponseError(response *http.Response) error {

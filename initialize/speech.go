@@ -262,7 +262,7 @@ func (h *Handler) getICEServers(client httpclient.AuroraHttpClient, proxyUrl str
 		return nil, err
 	}
 	defer resp.Body.Close()
-	duckgo.StoreVQDChallenge(resp.Header.Get("x-vqd-hash-1"))
+	duckgo.StoreVQDChallenge(proxyUrl, resp.Header.Get("x-vqd-hash-1"))
 
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("ICE servers returned %d", resp.StatusCode)
@@ -308,7 +308,7 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 		if err != nil {
 			return "", err
 		}
-		duckgo.StoreVQDChallenge(resp.Header.Get("x-vqd-hash-1"))
+		duckgo.StoreVQDChallenge(proxyUrl, resp.Header.Get("x-vqd-hash-1"))
 
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
@@ -320,7 +320,7 @@ func (h *Handler) sendSDPOffer(client httpclient.AuroraHttpClient, proxyUrl stri
 		if resp.StatusCode == 418 || resp.StatusCode == 429 {
 			log.Printf("[TTS] Session got %d, retrying (attempt %d/%d)", resp.StatusCode, i+1, maxRetries)
 			duckgo.ResetXVQD()
-			duckgo.StoreVQDChallenge(resp.Header.Get("x-vqd-hash-1"))
+			duckgo.StoreVQDChallenge(proxyUrl, resp.Header.Get("x-vqd-hash-1"))
 			continue
 		}
 
